@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tracing::info;

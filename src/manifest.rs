@@ -4,10 +4,10 @@
 //! material. Keys are only ever reconstructed on the viewer from escrow shares;
 //! see [`crate::escrow`] and [`crate::lease`].
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit},
 };
 use iroh::{PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
@@ -254,7 +254,10 @@ mod tests {
         let seed = random_nonce_seed();
         assert_eq!(segment_nonce(&seed, 1), segment_nonce(&seed, 1));
         assert_ne!(segment_nonce(&seed, 1), segment_nonce(&seed, 2));
-        assert_ne!(segment_nonce(&seed, 1), segment_nonce(&random_nonce_seed(), 1));
+        assert_ne!(
+            segment_nonce(&seed, 1),
+            segment_nonce(&random_nonce_seed(), 1)
+        );
     }
 
     fn sample_capsule(secret: &SecretKey) -> KeyCapsule {

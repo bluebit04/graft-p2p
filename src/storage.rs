@@ -7,9 +7,10 @@ use std::{
     sync::Mutex,
 };
 
-use anyhow::{bail, Context, Result};
+use crate::sync::MutexExt;
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use iroh_blobs::{store::fs::FsStore, Hash};
+use iroh_blobs::{Hash, store::fs::FsStore};
 use rusqlite::Connection;
 
 /// Disk-backed BLAKE3 blob storage with a hard quota on pinned bytes.
@@ -64,7 +65,7 @@ impl BlobStorage {
     }
 
     pub fn used_bytes(&self) -> Result<u64> {
-        let conn = self.meta.lock().expect("storage meta lock");
+        let conn = self.meta.lock_safe();
         let used: i64 = conn.query_row(
             "SELECT value FROM meta WHERE key = 'used_bytes'",
             [],
@@ -93,8 +94,7 @@ impl BlobStorage {
 
     /// Import a file from disk, pin it, and return its BLAKE3 hash.
     pub async fn import_path(&self, path: &Path) -> Result<Hash> {
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("stat {}", path.display()))?;
+        let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         let size = meta.len();
         self.ensure_quota(size)?;
 
@@ -130,7 +130,7 @@ impl BlobStorage {
 
     /// Record a pin for a blob already present in the store (e.g. after fetch).
     pub fn pin(&self, hash: Hash, size: u64) -> Result<()> {
-        let conn = self.meta.lock().expect("storage meta lock");
+        let conn = self.meta.lock_safe();
         let hash_hex = hash.to_hex();
         let existing: Option<i64> = conn
             .query_row(
@@ -187,9 +187,7 @@ impl BlobStorage {
         if length == 0 {
             return Ok(Bytes::new());
         }
-        let end = offset
-            .checked_add(length)
-            .context("range end overflow")?;
+        let end = offset.checked_add(length).context("range end overflow")?;
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut reader = self.store.blobs().reader(hash);
         reader
@@ -214,7 +212,7 @@ impl BlobStorage {
 
     /// Size of a pinned blob from the pin ledger, if known.
     pub fn pinned_size(&self, hash: Hash) -> Result<Option<u64>> {
-        let conn = self.meta.lock().expect("storage meta lock");
+        let conn = self.meta.lock_safe();
         let hash_hex = hash.to_hex();
         match conn.query_row(
             "SELECT size FROM pins WHERE hash = ?1",
@@ -229,7 +227,7 @@ impl BlobStorage {
 
     /// List all pinned hashes and sizes.
     pub fn list_pins(&self) -> Result<Vec<PinInfo>> {
-        let conn = self.meta.lock().expect("storage meta lock");
+        let conn = self.meta.lock_safe();
         let mut stmt = conn.prepare("SELECT hash, size FROM pins ORDER BY hash")?;
         let rows = stmt.query_map([], |row| {
             Ok(PinInfo {
@@ -255,14 +253,13 @@ impl BlobStorage {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, &bytes)
-            .with_context(|| format!("write export {}", path.display()))?;
+        std::fs::write(path, &bytes).with_context(|| format!("write export {}", path.display()))?;
         Ok(bytes.len() as u64)
     }
 
     /// Unpin a blob from the ledger (decrements used_bytes). Does not require blob presence.
     pub fn unpin(&self, hash: Hash) -> Result<()> {
-        let conn = self.meta.lock().expect("storage meta lock");
+        let conn = self.meta.lock_safe();
         let hash_hex = hash.to_hex();
         let size: Option<i64> = conn
             .query_row(
@@ -293,15 +290,18 @@ impl BlobStorage {
         self.unpin(hash)?;
         // Best-effort GC of FsStore payload files (Shadow-friendly).
         let hex = hash.to_hex();
-        let data_root = self.meta_path.parent().map(|p| p.join("blobs").join("data"));
-        if let Some(root) = data_root {
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for ent in entries.flatten() {
-                    let name = ent.file_name();
-                    let name = name.to_string_lossy();
-                    if name.contains(hex.as_str()) || name.starts_with(&hex[..16.min(hex.len())]) {
-                        let _ = std::fs::remove_file(ent.path());
-                    }
+        let data_root = self
+            .meta_path
+            .parent()
+            .map(|p| p.join("blobs").join("data"));
+        if let Some(root) = data_root
+            && let Ok(entries) = std::fs::read_dir(&root)
+        {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if name.contains(hex.as_str()) || name.starts_with(&hex[..16.min(hex.len())]) {
+                    let _ = std::fs::remove_file(ent.path());
                 }
             }
         }

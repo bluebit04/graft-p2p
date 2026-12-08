@@ -1,22 +1,23 @@
 //! Whisper ALPN `/graft/whisper/1`: audit mismatch + moderation + flags + escrow.
 
+use crate::sync::MutexExt;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::{
+    Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, Signature,
     endpoint::{Connection, RecvStream},
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, Signature,
 };
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::moderation::{verify_flag, FlagReceipt, SharedFlags};
+use crate::escrow::{self, EscrowShare};
+use crate::manifest::{KeyCapsule, verify_capsule};
+use crate::moderation::{FlagReceipt, SharedFlags, verify_flag};
 use crate::pow::{read_msg, read_msg_max, write_msg};
 use crate::reciprocity::ReciprocityLedger;
-use crate::escrow::{self, EscrowShare};
-use crate::manifest::{verify_capsule, KeyCapsule};
 use crate::vanguard::{ModerationKind, SharedVanguard};
 
 pub const WHISPER_ALPN: &[u8] = b"/graft/whisper/1";
@@ -153,7 +154,10 @@ pub fn sign_moderation(
     seq: u64,
 ) -> ([u8; 32], Vec<u8>) {
     let id = *secret.public().as_bytes();
-    let sig = secret.sign(&mod_payload(kind, &video_id, seq)).to_bytes().to_vec();
+    let sig = secret
+        .sign(&mod_payload(kind, &video_id, seq))
+        .to_bytes()
+        .to_vec();
     (id, sig)
 }
 
@@ -224,7 +228,10 @@ pub fn verify_share_escrow(msg: &ShareEscrowMsg, self_id: &[u8; 32]) -> Result<(
         .filter(|s| *s < msg.capsule.holders.len())
         .ok_or_else(|| anyhow::anyhow!("escrow share index out of range"))?;
     if &msg.capsule.holders[slot] != self_id {
-        bail!("capsule does not name us as holder of share {}", msg.share.index);
+        bail!(
+            "capsule does not name us as holder of share {}",
+            msg.share.index
+        );
     }
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&msg.creator_sig);
@@ -241,7 +248,6 @@ pub type SharedAnnounces = Arc<Mutex<std::collections::HashMap<String, ContentAn
 #[derive(Debug, Clone)]
 pub struct WhisperProtocol {
     ledger: Arc<ReciprocityLedger>,
-    known_peers: Arc<Mutex<std::collections::BTreeSet<EndpointId>>>,
     priority_audit: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     vanguard: SharedVanguard,
     flags: SharedFlags,
@@ -253,7 +259,6 @@ pub struct WhisperProtocol {
 impl WhisperProtocol {
     pub fn new(
         ledger: Arc<ReciprocityLedger>,
-        known_peers: Arc<Mutex<std::collections::BTreeSet<EndpointId>>>,
         priority_audit: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
         vanguard: SharedVanguard,
         flags: SharedFlags,
@@ -263,7 +268,6 @@ impl WhisperProtocol {
     ) -> Self {
         Self {
             ledger,
-            known_peers,
             priority_audit,
             vanguard,
             flags,
@@ -310,19 +314,16 @@ async fn handle_whisper(
     if trust < MIN_TRUST_FOR_WHISPER {
         bail!("whisper from low-trust peer {sender} trust={trust}");
     }
-    drop(proto.known_peers.lock());
 
-    let env: WhisperEnvelope = read_msg_max(recv, MAX_WHISPER_BYTES).await.context("decode whisper")?;
+    let env: WhisperEnvelope = read_msg_max(recv, MAX_WHISPER_BYTES)
+        .await
+        .context("decode whisper")?;
     match env {
         WhisperEnvelope::AuditMismatch(receipt) => {
             verify_receipt(sender, &receipt)?;
             let suspect = EndpointId::from_bytes(&receipt.suspect)
                 .map_err(|e| anyhow::anyhow!("bad suspect: {e}"))?;
-            proto
-                .priority_audit
-                .lock()
-                .expect("priority_audit")
-                .insert(suspect);
+            proto.priority_audit.lock_safe().insert(suspect);
             info!(
                 "sim_event whisper_acted sender={sender} suspect={suspect} hash={}",
                 Hash::from_bytes(receipt.hash)
@@ -332,7 +333,7 @@ async fn handle_whisper(
             // Accept if signatures verify; require at least one valid signer.
             // Full quorum is enforced at issuance time by Vanguard nodes.
             verify_moderation(&receipt, 1)?;
-            proto.vanguard.lock().expect("vg").apply_moderation(
+            proto.vanguard.lock_safe().apply_moderation(
                 receipt.kind.into(),
                 &receipt.video_id,
                 receipt.seq,
@@ -344,34 +345,30 @@ async fn handle_whisper(
             }
             // High weight_hint marks violating content for Vanguard revoke path.
             if flag.weight_hint >= 0.9 {
-                proto
-                    .flags
-                    .lock()
-                    .expect("flags")
-                    .mark_bad(&flag.video_id);
+                proto.flags.lock_safe().mark_bad(&flag.video_id);
             }
             let weight = proto
                 .ledger
                 .flag_weight(&sender_str, proto.max_debt_bytes)
                 .unwrap_or(0.0)
                 .max(flag.weight_hint);
-            let crossed = proto
-                .flags
-                .lock()
-                .expect("flags")
-                .cast(&flag, weight);
+            let crossed = proto.flags.lock_safe().cast(&flag, weight);
             if crossed {
-                let mut vg = proto.vanguard.lock().expect("vg");
+                let mut vg = proto.vanguard.lock_safe();
                 let seq = vg.state(&flag.video_id).seq().saturating_add(1);
                 vg.apply_moderation(ModerationKind::Pause, &flag.video_id, seq);
             }
-            if proto.vanguard.lock().expect("vg").is_vanguard
-                && proto.flags.lock().expect("flags").is_bad(&flag.video_id)
+            if proto.vanguard.lock_safe().is_vanguard
+                && proto.flags.lock_safe().is_bad(&flag.video_id)
             {
-                let mut vg = proto.vanguard.lock().expect("vg");
+                let mut vg = proto.vanguard.lock_safe();
                 let seq = vg.state(&flag.video_id).seq().saturating_add(1);
                 vg.apply_moderation(ModerationKind::Pause, &flag.video_id, seq);
-                vg.apply_moderation(ModerationKind::Revoke, &flag.video_id, seq.saturating_add(1));
+                vg.apply_moderation(
+                    ModerationKind::Revoke,
+                    &flag.video_id,
+                    seq.saturating_add(1),
+                );
             }
         }
         WhisperEnvelope::ShareEscrow(msg) => {
@@ -381,7 +378,7 @@ async fn handle_whisper(
             if sender.as_bytes() != &msg.capsule.creator_pubkey {
                 bail!("escrow must come from the capsule creator");
             }
-            let mut vg = proto.vanguard.lock().expect("vg");
+            let mut vg = proto.vanguard.lock_safe();
             // Refuse (rather than silently drop) so the creator learns this
             // holder did not take the share.
             if !vg.is_vanguard {
@@ -410,8 +407,7 @@ async fn handle_whisper(
             );
             proto
                 .announces
-                .lock()
-                .expect("announces")
+                .lock_safe()
                 .insert(ann.content_id.clone(), ann);
         }
     }
@@ -424,7 +420,12 @@ pub async fn send_whisper(
     peer: EndpointAddr,
     receipt: &WhisperReceipt,
 ) -> Result<()> {
-    send_envelope(endpoint, peer, WhisperEnvelope::AuditMismatch(receipt.clone())).await
+    send_envelope(
+        endpoint,
+        peer,
+        WhisperEnvelope::AuditMismatch(receipt.clone()),
+    )
+    .await
 }
 
 pub async fn send_envelope(

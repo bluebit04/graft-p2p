@@ -19,7 +19,10 @@ use graft::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "graft", about = "Decentralized reciprocal storage/compute node")]
+#[command(
+    name = "graft",
+    about = "Decentralized reciprocal storage/compute node"
+)]
 struct Cli {
     /// QUIC / iroh bind port.
     #[arg(long, default_value_t = 4101, global = true)]
@@ -278,11 +281,7 @@ async fn main() -> Result<()> {
             },
         );
 
-        let mut http = tokio::spawn(gateway::serve(
-            node.clone(),
-            config.bind,
-            config.http_port,
-        ));
+        let mut http = tokio::spawn(gateway::serve(node.clone(), config.bind, config.http_port));
 
         // Always bind the unified SPA+API router on --http-listen (default 127.0.0.1:7101).
         let mut gateway_http = Some(tokio::spawn(gateway::serve_listen(

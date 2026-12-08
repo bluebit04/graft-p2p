@@ -1,0 +1,53 @@
+name: sim
+
+# Deterministic 50-node Shadow run. Heavy (builds Shadow), so it runs on a schedule and on demand
+# rather than on every push.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+jobs:
+  shadow50:
+    runs-on: docker
+    container:
+      image: rust:1-bookworm
+    env:
+      SHADOW_REF: v3.3.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git cmake python3 python3-pip ffmpeg curl libglib2.0-dev libclang-dev \
+            libigraph-dev pkg-config xz-utils clang
+      - name: Build and install Shadow
+        run: |
+          git clone --depth 1 --branch "$SHADOW_REF" https://github.com/shadow/shadow.git /opt/shadow-src
+          cd /opt/shadow-src
+          ./setup build --jobs "$(nproc)"
+          ./setup install
+      - name: Build graft (release)
+        run: cargo build --locked --release
+      - name: Generate 50-node topology
+        run: python3 sim/generate_shadow.py --nodes 50 --duration 120s --out runs/shadow50.yaml
+      - name: Run Shadow
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          shadow --data-directory runs/shadow50.data runs/shadow50.yaml > runs/shadow50.log 2>&1
+      - name: Summarize
+        run: |
+          python3 sim/parse_results.py --data-dir runs/shadow50.data \
+            --roles runs/roles.json --shadow-log runs/shadow50.log | tee runs/summary.txt
+      - name: Gate on playback success
+        run: |
+          # Fail if any honest/seed/churn playback regressed below 100 percent.
+          ok=$(grep -E '^playback_success_%:' runs/summary.txt | awk '{print $2}')
+          echo "playback_success_%=$ok"
+          python3 -c "import sys; sys.exit(0 if float('$ok') >= 100.0 else 1)"
+      - uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: shadow-summary
+          path: runs/summary.txt

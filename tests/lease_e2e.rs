@@ -9,12 +9,12 @@ mod common;
 use std::{process::Command, time::Duration};
 
 use bytes::Bytes;
+use common::config;
 use graft::{
+    Node,
     compute::PublishMeta,
     vanguard::{ModerationKind, SharedVanguard},
-    Node,
 };
-use common::config;
 
 fn make_test_video(path: &std::path::Path) {
     let status = Command::new("ffmpeg")
@@ -46,7 +46,9 @@ async fn mesh(nodes: &[&Node]) {
 }
 
 fn pause(vg: &SharedVanguard, video: &str, seq: u64) {
-    vg.lock().unwrap().apply_moderation(ModerationKind::Pause, video, seq);
+    vg.lock()
+        .unwrap()
+        .apply_moderation(ModerationKind::Pause, video, seq);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -59,15 +61,25 @@ async fn playback_needs_a_quorum_of_live_holders() {
 
     let mut holders = Vec::new();
     for i in 0..5 {
-        holders.push(Node::start(config(root.join(format!("v{i}")), true)).await.unwrap());
+        holders.push(
+            Node::start(config(root.join(format!("v{i}")), true))
+                .await
+                .unwrap(),
+        );
     }
-    let creator = Node::start(config(root.join("creator"), false)).await.unwrap();
+    let creator = Node::start(config(root.join("creator"), false))
+        .await
+        .unwrap();
     // Viewers exist (and are connected) before publishing so the announce and
     // replication reach them; each phase below uses a fresh one so no cached
     // lease can mask a refusal.
     let mut viewers = Vec::new();
     for i in 0..4 {
-        viewers.push(Node::start(config(root.join(format!("viewer{i}")), false)).await.unwrap());
+        viewers.push(
+            Node::start(config(root.join(format!("viewer{i}")), false))
+                .await
+                .unwrap(),
+        );
     }
 
     let mut everyone: Vec<&Node> = holders.iter().collect();
@@ -103,11 +115,22 @@ async fn playback_needs_a_quorum_of_live_holders() {
     // The creator holds no key at all; only the escrow holders have shares.
     for h in &holders {
         assert!(
-            h.vanguard_state().lock().unwrap().get_share(&video_id).is_some(),
+            h.vanguard_state()
+                .lock()
+                .unwrap()
+                .get_share(&video_id)
+                .is_some(),
             "every holder received its share"
         );
     }
-    assert!(creator.vanguard_state().lock().unwrap().get_share(&video_id).is_none());
+    assert!(
+        creator
+            .vanguard_state()
+            .lock()
+            .unwrap()
+            .get_share(&video_id)
+            .is_none()
+    );
 
     // Viewer (not a holder, never saw a key) plays through leases.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -158,10 +181,21 @@ async fn playback_needs_a_quorum_of_live_holders() {
             .lock()
             .unwrap()
             .apply_moderation(ModerationKind::Unpause, &video_id, 10);
-        assert!(h.vanguard_state().lock().unwrap().get_share(&video_id).is_none());
+        assert!(
+            h.vanguard_state()
+                .lock()
+                .unwrap()
+                .get_share(&video_id)
+                .is_none()
+        );
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(viewers[3].serve_video_segment(&video_id, &seg).await.is_err());
+    assert!(
+        viewers[3]
+            .serve_video_segment(&video_id, &seg)
+            .await
+            .is_err()
+    );
 
     for n in holders {
         let _ = n.shutdown().await;
@@ -183,7 +217,10 @@ async fn lone_node_degrades_to_self_escrow_and_still_plays_its_own_video() {
 
     let node = Node::start(config(root.join("solo"), false)).await.unwrap();
     let result = node
-        .publish_video(Bytes::from(std::fs::read(&input).unwrap()), PublishMeta::default())
+        .publish_video(
+            Bytes::from(std::fs::read(&input).unwrap()),
+            PublishMeta::default(),
+        )
         .await
         .expect("a lone node can publish");
     let (_, m) = node

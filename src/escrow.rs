@@ -15,16 +15,16 @@
 //! `s` is a uniformly random 252-bit scalar, so `C_0` gives no usable
 //! information about the content key derived from it.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use curve25519_dalek::{
+    RistrettoPoint, Scalar,
     constants::{RISTRETTO_BASEPOINT_COMPRESSED, RISTRETTO_BASEPOINT_POINT},
     ristretto::CompressedRistretto,
-    RistrettoPoint, Scalar,
 };
 use serde::{Deserialize, Serialize};
 use vsss_rs::{
-    feldman, DefaultShare, FeldmanVerifierSet, IdentifierPrimeField, ReadableShareSet, Share,
-    ShareVerifierGroup, ValueGroup,
+    DefaultShare, FeldmanVerifierSet, IdentifierPrimeField, ReadableShareSet, Share,
+    ShareVerifierGroup, ValueGroup, feldman,
 };
 
 /// Highest share count (indices are one byte, 0 is reserved for the secret).
@@ -142,8 +142,9 @@ pub fn deal(n: usize, t: usize) -> Result<Dealing> {
         });
     }
     let secret = IdentifierPrimeField(scalar);
-    let (shares, verifier) = feldman::split_secret::<VShare, VVerifier>(t, n, &secret, None, &mut rng)
-        .map_err(|e| anyhow!("feldman split failed: {e:?}"))?;
+    let (shares, verifier) =
+        feldman::split_secret::<VShare, VVerifier>(t, n, &secret, None, &mut rng)
+            .map_err(|e| anyhow!("feldman split failed: {e:?}"))?;
     let commitments: Vec<[u8; 32]> = verifier.iter().map(|v| v.0.compress().to_bytes()).collect();
     let mut out = Vec::with_capacity(n);
     for sh in &shares {
@@ -244,7 +245,11 @@ mod tests {
         for a in 0..n {
             for b in (a + 1)..n {
                 for c in (b + 1)..n {
-                    let picked = [d.shares[a].clone(), d.shares[b].clone(), d.shares[c].clone()];
+                    let picked = [
+                        d.shares[a].clone(),
+                        d.shares[b].clone(),
+                        d.shares[c].clone(),
+                    ];
                     assert_eq!(combine(&picked, &d.commitments).unwrap(), d.content_key);
                     subsets += 1;
                 }
@@ -286,7 +291,11 @@ mod tests {
         let a = deal(5, 3).unwrap();
         let b = deal(5, 3).unwrap();
         assert!(verify_share(&b.shares[0], &a.commitments).is_err());
-        let mixed = [a.shares[0].clone(), a.shares[1].clone(), b.shares[2].clone()];
+        let mixed = [
+            a.shares[0].clone(),
+            a.shares[1].clone(),
+            b.shares[2].clone(),
+        ];
         assert!(combine(&mixed, &a.commitments).is_err());
     }
 
@@ -312,7 +321,11 @@ mod tests {
     #[test]
     fn duplicate_zero_and_noncanonical_shares_are_rejected() {
         let d = deal(5, 3).unwrap();
-        let dup = [d.shares[0].clone(), d.shares[0].clone(), d.shares[1].clone()];
+        let dup = [
+            d.shares[0].clone(),
+            d.shares[0].clone(),
+            d.shares[1].clone(),
+        ];
         assert!(combine(&dup, &d.commitments).is_err());
         let mut zero = d.shares[0].clone();
         zero.index = 0;
@@ -361,7 +374,12 @@ mod tests {
     fn debug_output_never_contains_share_bytes() {
         let d = deal(3, 2).unwrap();
         let rendered = format!("{:?} {:?}", d.shares[0], d);
-        let needle = d.shares[0].y.iter().map(|b| format!("{b}")).collect::<Vec<_>>().join(", ");
+        let needle = d.shares[0]
+            .y
+            .iter()
+            .map(|b| format!("{b}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         assert!(!rendered.contains(&needle));
     }
 }

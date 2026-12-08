@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use crate::sync::MutexExt;
 use std::{path::Path, sync::Mutex};
 
 use anyhow::{Context, Result};
@@ -87,7 +88,7 @@ impl ReciprocityLedger {
     }
 
     pub fn ensure_peer(&self, node_id: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "INSERT INTO peer_ledger(
                 node_id, bytes_served, bytes_received, compute_served, compute_received,
@@ -103,7 +104,7 @@ impl ReciprocityLedger {
     /// Hours since first_seen, or 0 on error.
     pub fn uptime_hours(&self, node_id: &str) -> Result<f64> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         let hours: f64 = conn.query_row(
             "SELECT CAST((julianday('now') - julianday(first_seen)) * 24.0 AS REAL)
              FROM peer_ledger WHERE node_id = ?1",
@@ -131,7 +132,7 @@ impl ReciprocityLedger {
     /// Penalty for overturned flags: −20 trust, throttle.
     pub fn apply_false_flag_penalty(&self, node_id: &str) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         let trust: i64 = conn.query_row(
             "SELECT trust_score FROM peer_ledger WHERE node_id = ?1",
             [node_id],
@@ -157,7 +158,7 @@ impl ReciprocityLedger {
 
     pub fn record_served(&self, node_id: &str, bytes: u64) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "UPDATE peer_ledger
              SET bytes_served = bytes_served + ?1,
@@ -170,7 +171,7 @@ impl ReciprocityLedger {
 
     pub fn record_received(&self, node_id: &str, bytes: u64) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "UPDATE peer_ledger
              SET bytes_received = bytes_received + ?1,
@@ -183,7 +184,7 @@ impl ReciprocityLedger {
 
     pub fn record_compute_served(&self, node_id: &str, units: u64) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "UPDATE peer_ledger
              SET compute_served = compute_served + ?1,
@@ -196,7 +197,7 @@ impl ReciprocityLedger {
 
     pub fn record_compute_received(&self, node_id: &str, units: u64) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "UPDATE peer_ledger
              SET compute_received = compute_received + ?1,
@@ -210,7 +211,7 @@ impl ReciprocityLedger {
     pub fn record_audit_pass(&self, node_id: &str) -> Result<PeerLedgerStatus> {
         self.ensure_peer(node_id)?;
         {
-            let conn = self.conn.lock().expect("ledger lock");
+            let conn = self.conn.lock_safe();
             let trust: i64 = conn.query_row(
                 "SELECT trust_score FROM peer_ledger WHERE node_id = ?1",
                 [node_id],
@@ -233,7 +234,7 @@ impl ReciprocityLedger {
     pub fn record_audit_mismatch(&self, node_id: &str) -> Result<PeerLedgerStatus> {
         self.ensure_peer(node_id)?;
         {
-            let conn = self.conn.lock().expect("ledger lock");
+            let conn = self.conn.lock_safe();
             let trust: i64 = conn.query_row(
                 "SELECT trust_score FROM peer_ledger WHERE node_id = ?1",
                 [node_id],
@@ -256,7 +257,7 @@ impl ReciprocityLedger {
     pub fn record_audit_timeout(&self, node_id: &str) -> Result<PeerLedgerStatus> {
         self.ensure_peer(node_id)?;
         {
-            let conn = self.conn.lock().expect("ledger lock");
+            let conn = self.conn.lock_safe();
             conn.execute(
                 "UPDATE peer_ledger
                  SET audits_timeout = audits_timeout + 1,
@@ -278,7 +279,7 @@ impl ReciprocityLedger {
 
     pub fn mark_onboarded(&self, node_id: &str) -> Result<()> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "UPDATE peer_ledger
              SET onboarded = 1, updated_at = datetime('now')
@@ -317,7 +318,7 @@ impl ReciprocityLedger {
         };
         if snap.throttled {
             if !work_first && snap.deficit <= cap as i64 {
-                let conn = self.conn.lock().expect("ledger lock");
+                let conn = self.conn.lock_safe();
                 conn.execute(
                     "UPDATE peer_ledger
                      SET throttled = 0, updated_at = datetime('now')
@@ -333,7 +334,7 @@ impl ReciprocityLedger {
         }
         let deficit = snap.deficit;
         if deficit > cap as i64 {
-            let conn = self.conn.lock().expect("ledger lock");
+            let conn = self.conn.lock_safe();
             conn.execute(
                 "UPDATE peer_ledger
                  SET throttled = 1, updated_at = datetime('now')
@@ -351,7 +352,7 @@ impl ReciprocityLedger {
 
     pub fn peer_snapshot(&self, node_id: &str) -> Result<PeerLedgerStatus> {
         self.ensure_peer(node_id)?;
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         conn.query_row(
             "SELECT node_id, bytes_served, bytes_received, compute_served, compute_received,
                     audits_passed, audits_failed, audits_timeout, trust_score, throttled, onboarded
@@ -363,7 +364,7 @@ impl ReciprocityLedger {
     }
 
     pub fn list_peers(&self) -> Result<Vec<PeerLedgerStatus>> {
-        let conn = self.conn.lock().expect("ledger lock");
+        let conn = self.conn.lock_safe();
         let mut stmt = conn.prepare(
             "SELECT node_id, bytes_served, bytes_received, compute_served, compute_received,
                     audits_passed, audits_failed, audits_timeout, trust_score, throttled, onboarded
@@ -520,7 +521,10 @@ mod tests {
         for _ in 0..20 {
             l.record_audit_pass("good").unwrap();
         }
-        assert_eq!(l.peer_snapshot("good").unwrap().trust_score, TRUST_MAX as u64);
+        assert_eq!(
+            l.peer_snapshot("good").unwrap().trust_score,
+            TRUST_MAX as u64
+        );
         for _ in 0..10 {
             l.record_audit_fail("bad").unwrap();
         }
@@ -558,7 +562,8 @@ mod tests {
         l.mark_onboarded("a").unwrap();
 
         // Exactly at the cold-start cap is allowed (the check is `deficit > cap`).
-        l.record_served("a", ReciprocityLedger::COLD_START_MAX_DEBT).unwrap();
+        l.record_served("a", ReciprocityLedger::COLD_START_MAX_DEBT)
+            .unwrap();
         assert!(l.allow_serve("a", MAX_DEBT, true).unwrap());
 
         // One byte over the cap is refused and the peer becomes throttled.
@@ -571,11 +576,13 @@ mod tests {
     fn throttle_is_sticky_under_work_first_until_an_audit_passes() {
         let (l, _d) = ledger();
         l.mark_onboarded("a").unwrap();
-        l.record_served("a", ReciprocityLedger::COLD_START_MAX_DEBT + 1).unwrap();
+        l.record_served("a", ReciprocityLedger::COLD_START_MAX_DEBT + 1)
+            .unwrap();
         assert!(!l.allow_serve("a", MAX_DEBT, true).unwrap());
 
         // Paying the debt back is not enough by itself while work-first is on.
-        l.record_received("a", ReciprocityLedger::COLD_START_MAX_DEBT + 1).unwrap();
+        l.record_received("a", ReciprocityLedger::COLD_START_MAX_DEBT + 1)
+            .unwrap();
         assert_eq!(l.peer_snapshot("a").unwrap().deficit, 0);
         assert!(!l.allow_serve("a", MAX_DEBT, true).unwrap());
 

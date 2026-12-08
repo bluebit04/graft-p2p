@@ -1,11 +1,7 @@
 //! In-process autonomous workload for Shadow simulations.
 
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use crate::sync::MutexExt;
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -17,7 +13,7 @@ use tracing::{info, warn};
 
 use iroh::EndpointAddr;
 
-use crate::p2p::{parse_peer_addr, Node, PeerTicketInfo};
+use crate::p2p::{Node, PeerTicketInfo, parse_peer_addr};
 use crate::pex;
 use crate::storage::PinInfo;
 
@@ -90,20 +86,20 @@ async fn run(node: Arc<Node>, cfg: SimDriverConfig) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(ref url) = cfg.relay_http {
-        if let Err(err) = discover_relay(&node, url).await {
-            warn!("sim_event relay_discover fail err={err:#}");
-        }
+    if let Some(ref url) = cfg.relay_http
+        && let Err(err) = discover_relay(&node, url).await
+    {
+        warn!("sim_event relay_discover fail err={err:#}");
     }
 
-    if let Some(ref url) = cfg.bootstrap_http {
-        if let Err(err) = join_bootstrap(&node, url).await {
-            warn!("sim_event bootstrap_join fail err={err:#}");
-        }
+    if let Some(ref url) = cfg.bootstrap_http
+        && let Err(err) = join_bootstrap(&node, url).await
+    {
+        warn!("sim_event bootstrap_join fail err={err:#}");
     }
 
-    let upload_every = (cfg.auto_upload_secs > 0 && !cfg.leech)
-        .then(|| Duration::from_secs(cfg.auto_upload_secs));
+    let upload_every =
+        (cfg.auto_upload_secs > 0 && !cfg.leech).then(|| Duration::from_secs(cfg.auto_upload_secs));
     let audit_every = (cfg.auto_audit_secs > 0).then(|| Duration::from_secs(cfg.auto_audit_secs));
     let pex_enabled = cfg.target_peers > 0;
     let mut rejectors: HashSet<EndpointId> = HashSet::new();
@@ -195,25 +191,20 @@ async fn discover_relay(node: &Node, relay_http: &str) -> Result<()> {
     let mut last_err = None;
     for attempt in 1..=60 {
         match client.get(format!("{base}/status")).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<BootstrapStatus>().await {
-                    Ok(s) => {
-                        let ticket = s
-                            .relay_ticket
-                            .clone()
-                            .unwrap_or_else(|| s.ticket.clone());
-                        let addr = parse_peer_addr(&ticket)?;
-                        node.set_external_relay(addr.clone());
-                        node.remember_peer_nat_public(addr.id);
-                        info!(
-                            "sim_event relay_discover ok ticket={} id={}",
-                            ticket, addr.id
-                        );
-                        return Ok(());
-                    }
-                    Err(err) => last_err = Some(err.to_string()),
+            Ok(resp) if resp.status().is_success() => match resp.json::<BootstrapStatus>().await {
+                Ok(s) => {
+                    let ticket = s.relay_ticket.clone().unwrap_or_else(|| s.ticket.clone());
+                    let addr = parse_peer_addr(&ticket)?;
+                    node.set_external_relay(addr.clone());
+                    node.remember_peer_nat_public(addr.id);
+                    info!(
+                        "sim_event relay_discover ok ticket={} id={}",
+                        ticket, addr.id
+                    );
+                    return Ok(());
                 }
-            }
+                Err(err) => last_err = Some(err.to_string()),
+            },
             Ok(resp) => last_err = Some(format!("HTTP {}", resp.status())),
             Err(err) => last_err = Some(err.to_string()),
         }
@@ -262,14 +253,13 @@ async fn join_bootstrap(node: &Node, bootstrap_http: &str) -> Result<()> {
         ))?
     };
 
-    if let Some(ref rt) = status.relay_ticket {
-        if matches!(node.relay_mode(), crate::p2p::GraftRelayMode::External) {
-            if let Ok(addr) = parse_peer_addr(rt) {
-                node.set_external_relay(addr.clone());
-                node.remember_peer_nat_public(addr.id);
-                info!("sim_event relay_discover ok via_bootstrap ticket={rt}");
-            }
-        }
+    if let Some(ref rt) = status.relay_ticket
+        && matches!(node.relay_mode(), crate::p2p::GraftRelayMode::External)
+        && let Ok(addr) = parse_peer_addr(rt)
+    {
+        node.set_external_relay(addr.clone());
+        node.remember_peer_nat_public(addr.id);
+        info!("sim_event relay_discover ok via_bootstrap ticket={rt}");
     }
 
     for vt in &status.vanguard_tickets {
@@ -277,10 +267,10 @@ async fn join_bootstrap(node: &Node, bootstrap_http: &str) -> Result<()> {
             node.remember_vanguard(addr);
         }
     }
-    if status.vanguard {
-        if let Ok(addr) = parse_peer_addr(&status.ticket) {
-            node.remember_vanguard(addr);
-        }
+    if status.vanguard
+        && let Ok(addr) = parse_peer_addr(&status.ticket)
+    {
+        node.remember_vanguard(addr);
     }
 
     let bootstrap_addr = parse_peer_addr(&status.ticket)?;
@@ -321,7 +311,9 @@ async fn do_pex(node: &Node, target_peers: usize) -> Result<()> {
         info!("sim_event pex skip reason=no_peers");
         return Ok(());
     };
-    let reply = pex::pex_rpc(node.endpoint(), peer).await.context("pex_rpc")?;
+    let reply = pex::pex_rpc(node.endpoint(), peer)
+        .await
+        .context("pex_rpc")?;
     for info in reply.peers {
         if node.peer_count() >= target_peers {
             break;
@@ -434,7 +426,7 @@ async fn do_upload(node: &Node, upload_file: Option<&PathBuf>) -> Result<()> {
         }
 
         if node.is_bad_uploader() {
-            node.flags().lock().expect("flags").mark_bad(video_id);
+            node.flags().lock_safe().mark_bad(video_id);
             // Force high weight_hint so Vanguards treat as violating content.
             let secret = node.endpoint().secret_key();
             let flag = crate::moderation::make_flag(
@@ -476,7 +468,10 @@ async fn do_upload(node: &Node, upload_file: Option<&PathBuf>) -> Result<()> {
                         );
                     }
                     Err(err) => {
-                        warn!("sim_event playback_fetch fail hash={} err={err:#}", seg.hash);
+                        warn!(
+                            "sim_event playback_fetch fail hash={} err={err:#}",
+                            seg.hash
+                        );
                     }
                 },
                 Err(err) => warn!("sim_event playback_fetch fail bad_hash err={err}"),
@@ -490,41 +485,41 @@ async fn do_upload(node: &Node, upload_file: Option<&PathBuf>) -> Result<()> {
 async fn do_moderation(node: &Node) -> Result<()> {
     if !node.is_vanguard() {
         // Brigaders keep poking flags / spam.
-        if node.is_brigader() {
-            if let Some(peer) = node.random_peer_addr() {
-                let comment = crate::comments::sign_comment(
-                    node.endpoint().secret_key(),
-                    crate::comments::Comment {
-                        video_id: "unknown".into(),
-                        parent_msg_hash: [0u8; 32],
-                        ts_ms: crate::manifest::now_ms(),
-                        author_pubkey: [0u8; 32],
-                        body: "SPAM again".into(),
-                        sig: Vec::new(),
-                    },
-                );
-                let _ = crate::comments::send_comment(
-                    node.endpoint(),
-                    peer,
-                    crate::comments::CommentMsg::Post(comment),
-                )
-                .await;
-            }
+        if node.is_brigader()
+            && let Some(peer) = node.random_peer_addr()
+        {
+            let comment = crate::comments::sign_comment(
+                node.endpoint().secret_key(),
+                crate::comments::Comment {
+                    video_id: "unknown".into(),
+                    parent_msg_hash: [0u8; 32],
+                    ts_ms: crate::manifest::now_ms(),
+                    author_pubkey: [0u8; 32],
+                    body: "SPAM again".into(),
+                    sig: Vec::new(),
+                },
+            );
+            let _ = crate::comments::send_comment(
+                node.endpoint(),
+                peer,
+                crate::comments::CommentMsg::Post(comment),
+            )
+            .await;
         }
         return Ok(());
     }
 
     // Revoke bad-uploader videos.
-    let bad = node.flags().lock().expect("flags").bad_videos();
+    let bad = node.flags().lock_safe().bad_videos();
     for video_id in bad {
-        let st = node.vanguard_state().lock().expect("vg").state(&video_id);
+        let st = node.vanguard_state().lock_safe().state(&video_id);
         if st.is_revoked() {
             continue;
         }
         let seq = st.seq().saturating_add(1);
         {
             let vg_arc = node.vanguard_state();
-            let mut vg = vg_arc.lock().expect("vg");
+            let mut vg = vg_arc.lock_safe();
             vg.apply_moderation(crate::vanguard::ModerationKind::Pause, &video_id, seq);
             vg.apply_moderation(
                 crate::vanguard::ModerationKind::Revoke,
@@ -552,22 +547,20 @@ async fn do_moderation(node: &Node) -> Result<()> {
     }
 
     // One honest provisional pause → retention check → unpause per vanguard.
-    static HONEST_DONE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static HONEST_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !HONEST_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let video_id = format!("honest-review-{}", &node.endpoint_id().to_string()[..8]);
-        node.flags()
-            .lock()
-            .expect("flags")
-            .mark_honest_review(&video_id);
-        node.vanguard_state()
-            .lock()
-            .expect("vg")
-            .register_video(video_id.clone(), [0u8; 32], Vec::new(), 0);
+        node.flags().lock_safe().mark_honest_review(&video_id);
+        node.vanguard_state().lock_safe().register_video(
+            video_id.clone(),
+            [0u8; 32],
+            Vec::new(),
+            0,
+        );
         info!("sim_event provisional_pause video={video_id} weight_sum=3.000");
         {
             let vg_arc = node.vanguard_state();
-            let mut vg = vg_arc.lock().expect("vg");
+            let mut vg = vg_arc.lock_safe();
             vg.apply_moderation(crate::vanguard::ModerationKind::Pause, &video_id, 1);
         }
         let pins = node.status()?.pins.len();
@@ -575,12 +568,12 @@ async fn do_moderation(node: &Node) -> Result<()> {
         let _ = node.playback_allowed(&video_id);
         {
             let vg_arc = node.vanguard_state();
-            let mut vg = vg_arc.lock().expect("vg");
+            let mut vg = vg_arc.lock_safe();
             vg.apply_moderation(crate::vanguard::ModerationKind::Unpause, &video_id, 2);
         }
         crate::moderation::penalize_false_flags(
             node.ledger(),
-            &node.flags().lock().expect("flags"),
+            &node.flags().lock_safe(),
             &video_id,
         );
     }
@@ -610,11 +603,11 @@ async fn do_leech_fetch(
 ) -> Result<()> {
     let role = if sybil_leech { "sybil" } else { "leech" };
     let mut hashes: Vec<String> = Vec::new();
-    if let Some(url) = bootstrap_http {
-        if let Ok(pins) = fetch_bootstrap_pins(url).await {
-            for p in pins {
-                hashes.push(p.hash);
-            }
+    if let Some(url) = bootstrap_http
+        && let Ok(pins) = fetch_bootstrap_pins(url).await
+    {
+        for p in pins {
+            hashes.push(p.hash);
         }
     }
     if let Ok(local) = node.storage().list_pins() {

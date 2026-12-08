@@ -3,18 +3,19 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use anyhow::{bail, Context, Result};
+use crate::sync::MutexExt;
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr, EndpointId,
 };
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ impl RelayProtocol {
     }
 
     fn try_acquire(&self, peer: EndpointId) -> bool {
-        let mut map = self.circuits.lock().expect("circuits lock");
+        let mut map = self.circuits.lock_safe();
         let counter = map.entry(peer).or_insert_with(|| AtomicUsize::new(0));
         let cur = counter.load(Ordering::Relaxed);
         if cur >= MAX_CIRCUITS_PER_PEER {
@@ -109,7 +110,7 @@ impl RelayProtocol {
     }
 
     fn release(&self, peer: EndpointId) {
-        let map = self.circuits.lock().expect("circuits lock");
+        let map = self.circuits.lock_safe();
         if let Some(counter) = map.get(&peer) {
             let cur = counter.load(Ordering::Relaxed);
             counter.store(cur.saturating_sub(1), Ordering::Relaxed);
@@ -291,8 +292,8 @@ async fn serve_blob_proxy(
         .await?;
         sent = end;
         // Crude pacing toward RELAY_RATE_BYTES_PER_SEC.
-        let sleep_ns = (piece.len() as u64).saturating_mul(1_000_000_000)
-            / RELAY_RATE_BYTES_PER_SEC.max(1);
+        let sleep_ns =
+            (piece.len() as u64).saturating_mul(1_000_000_000) / RELAY_RATE_BYTES_PER_SEC.max(1);
         if sleep_ns > 0 {
             tokio::time::sleep(Duration::from_nanos(sleep_ns.min(50_000_000))).await;
         }
@@ -335,8 +336,11 @@ async fn serve_rpc_pipe(
     )
     .await?;
     // Ignore OpenOk/Err from target if any — drain one message optionally.
-    let _ = tokio::time::timeout(Duration::from_millis(500), read_msg::<RelayOpenOk>(&mut t_recv))
-        .await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        read_msg::<RelayOpenOk>(&mut t_recv),
+    )
+    .await;
 
     let mut bytes = 0u64;
     loop {

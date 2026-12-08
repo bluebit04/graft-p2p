@@ -6,7 +6,7 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{config, free_tcp_port};
-use graft::{gateway, Node};
+use graft::{Node, gateway};
 use reqwest::{Client, Method, StatusCode};
 
 struct Rig {
@@ -29,7 +29,11 @@ async fn rig(name: &str) -> Rig {
     cfg.http_port = public_port;
     let node = Arc::new(Node::start(cfg.clone()).await.unwrap());
     tokio::spawn(gateway::serve_listen(node.clone(), cfg.http_listen.clone()));
-    tokio::spawn(gateway::serve(node.clone(), "127.0.0.1".parse().unwrap(), public_port));
+    tokio::spawn(gateway::serve(
+        node.clone(),
+        "127.0.0.1".parse().unwrap(),
+        public_port,
+    ));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let token = std::fs::read_to_string(dir.join("node").join(gateway::CONTROL_TOKEN_FILE))
         .expect("token file written")
@@ -48,7 +52,8 @@ async fn rig(name: &str) -> Rig {
 
 impl Rig {
     fn req(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.client.request(method, format!("{}{path}", self.control))
+        self.client
+            .request(method, format!("{}{path}", self.control))
     }
     fn authed(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.req(method, path).bearer_auth(&self.token)
@@ -87,7 +92,12 @@ async fn control_plane_requires_a_token() {
 
     // Mutating routes need it too.
     let body = serde_json::json!({ "paused": true });
-    let resp = r.req(Method::POST, "/api/seeding").json(&body).send().await.unwrap();
+    let resp = r
+        .req(Method::POST, "/api/seeding")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let resp = r
         .authed(Method::POST, "/api/seeding")
@@ -168,7 +178,12 @@ async fn foreign_origins_are_refused_but_own_origins_work() {
     let r = rig("origin").await;
     let body = serde_json::json!({ "paused": false });
 
-    for origin in ["https://evil.example", "null", "http://127.0.0.1:9", "http://localhost"] {
+    for origin in [
+        "https://evil.example",
+        "null",
+        "http://127.0.0.1:9",
+        "http://localhost",
+    ] {
         let resp = r
             .authed(Method::POST, "/api/seeding")
             .header("Origin", origin)
@@ -192,7 +207,12 @@ async fn foreign_origins_are_refused_but_own_origins_work() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // No token and no Origin: unauthenticated, not a free pass.
-    let resp = r.req(Method::POST, "/api/seeding").json(&body).send().await.unwrap();
+    let resp = r
+        .req(Method::POST, "/api/seeding")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     // A same-origin request without a token is still unauthenticated.
     let resp = r
@@ -224,7 +244,12 @@ async fn foreign_origins_are_refused_but_own_origins_work() {
 async fn peer_facing_listener_exposes_only_sanitized_status_and_connect() {
     let r = rig("public").await;
 
-    let resp = r.client.get(format!("{}/status", r.public)).send().await.unwrap();
+    let resp = r
+        .client
+        .get(format!("{}/status", r.public))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let v: serde_json::Value = resp.json().await.unwrap();
     assert!(v.get("ticket").is_some(), "bootstrap needs the ticket");
@@ -252,7 +277,8 @@ async fn peer_facing_listener_exposes_only_sanitized_status_and_connect() {
             .await
             .unwrap();
         assert!(
-            resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::METHOD_NOT_ALLOWED,
+            resp.status() == StatusCode::NOT_FOUND
+                || resp.status() == StatusCode::METHOD_NOT_ALLOWED,
             "{method} {path} must not exist on the public listener, got {}",
             resp.status()
         );

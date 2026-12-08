@@ -20,13 +20,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::{
+    Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
-    http::{header, Method, StatusCode},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use bytes::Bytes;
 use iroh_blobs::Hash;
@@ -38,8 +38,8 @@ use crate::{
     compute::{self, PublishMeta},
     manifest::HlsManifest,
     p2p::{
-        parse_peer_addr, AuditResult, CatalogItem, FetchResult, FeedItem, ItemDetail, LibrarySnapshot,
-        Node, NodeApiStatus, NodeStatus, StoragePinResult, TranscodeUploadResult,
+        AuditResult, CatalogItem, FeedItem, FetchResult, ItemDetail, LibrarySnapshot, Node,
+        NodeApiStatus, NodeStatus, StoragePinResult, TranscodeUploadResult, parse_peer_addr,
     },
 };
 
@@ -137,7 +137,7 @@ impl Guard {
         } else {
             host.split(':').next().unwrap_or("").to_string()
         };
-        self.hosts.iter().any(|h| *h == name)
+        self.hosts.contains(&name)
     }
 
     fn origin_allowed(&self, origin: &str) -> bool {
@@ -172,13 +172,13 @@ fn reject(status: StatusCode, message: &str) -> Response {
 /// attach headers.
 fn query_token_allowed(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
-        && (path.starts_with("/graft/") || path.starts_with("/blob/") || path.starts_with("/watch/"))
+        && (path.starts_with("/graft/")
+            || path.starts_with("/blob/")
+            || path.starts_with("/watch/"))
 }
 
 fn query_token(query: Option<&str>) -> Option<&str> {
-    query?
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("token="))
+    query?.split('&').find_map(|kv| kv.strip_prefix("token="))
 }
 
 async fn guard(State(g): State<Guard>, req: Request, next: Next) -> Response {
@@ -303,10 +303,7 @@ fn api_router(state: AppState) -> Router {
         .route("/audit", post(audit))
         .route("/connect", post(connect))
         .route("/watch/{manifest_hash}", get(watch_redirect))
-        .route(
-            "/watch/{manifest_hash}/playlist.m3u8",
-            get(watch_playlist),
-        )
+        .route("/watch/{manifest_hash}/playlist.m3u8", get(watch_playlist))
         .route("/blob/{hash}", get(blob))
         .route("/graft/{content_id}/playlist.m3u8", get(graft_playlist))
         .route("/graft/{content_id}/index.m3u8", get(graft_playlist))
@@ -463,10 +460,7 @@ async fn api_comment(
     Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let parent = body
-        .parent_msg_hash
-        .as_deref()
-        .and_then(|s| parse_hex32_opt(s));
+    let parent = body.parent_msg_hash.as_deref().and_then(parse_hex32_opt);
     let hash = state
         .node
         .post_comment(&id, body.body, parent)
@@ -541,7 +535,9 @@ async fn api_pin(
     Json(body): Json<PinBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.node.set_pinned(&id, body.pinned);
-    Ok(Json(serde_json::json!({ "ok": true, "pinned": body.pinned })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "pinned": body.pinned }),
+    ))
 }
 
 async fn api_storage_pin(

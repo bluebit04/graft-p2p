@@ -6,12 +6,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{bail, Context, Result};
+use crate::sync::MutexExt;
+use anyhow::{Context, Result, bail};
 use iroh::{
+    EndpointAddr, EndpointId, SecretKey, TransportAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
-    EndpointAddr, EndpointId, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -110,7 +111,7 @@ pub fn grind_secret_key(c1: u32) -> SecretKey {
             info!("pow static grind ok c1={c1} attempts={attempts} id={id}");
             return key;
         }
-        if attempts % 10_000 == 0 {
+        if attempts.is_multiple_of(10_000) {
             info!("pow static grinding c1={c1} attempts={attempts}");
         }
     }
@@ -126,7 +127,7 @@ pub fn grind_nonce(id: &EndpointId, c2: u32) -> [u8; 32] {
             info!("pow dynamic grind ok c2={c2} attempts={attempts}");
             return nonce;
         }
-        if attempts % 10_000 == 0 {
+        if attempts.is_multiple_of(10_000) {
             info!("pow dynamic grinding c2={c2} attempts={attempts}");
         }
     }
@@ -135,8 +136,8 @@ pub fn grind_nonce(id: &EndpointId, c2: u32) -> [u8; 32] {
 /// Load or create `secret.key` satisfying static PoW `c1`.
 pub fn load_or_create_secret_key(path: &Path, c1: u32) -> Result<SecretKey> {
     if path.exists() {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("read secret key {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("read secret key {}", path.display()))?;
         let arr: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -163,8 +164,8 @@ pub fn load_or_create_secret_key(path: &Path, c1: u32) -> Result<SecretKey> {
 /// Load or create `pow.nonce` satisfying dynamic PoW `c2`.
 pub fn load_or_create_nonce(path: &Path, id: &EndpointId, c2: u32) -> Result<[u8; 32]> {
     if path.exists() {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("read pow nonce {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("read pow nonce {}", path.display()))?;
         let arr: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -280,11 +281,8 @@ fn remember_inbound_peer(
 ) {
     let addr = endpoint_addr_from_quic(peer, quic_addr);
     memory_lookup.add_endpoint_info(addr.clone());
-    known_peers.lock().expect("known_peers lock").insert(peer);
-    peer_addrs
-        .lock()
-        .expect("peer_addrs lock")
-        .insert(peer, addr);
+    known_peers.lock_safe().insert(peer);
+    peer_addrs.lock_safe().insert(peer, addr);
 }
 
 async fn handle_inbound(
@@ -305,15 +303,9 @@ async fn handle_inbound(
 ) -> Result<()> {
     let hello: IdHello = read_msg(recv).await.context("decode peer IdHello")?;
     verify_peer_pow(&peer, &hello.nonce, c1, c2)?;
-    peer_nats
-        .lock()
-        .expect("peer_nats lock")
-        .insert(peer, hello.is_cgnat());
+    peer_nats.lock_safe().insert(peer, hello.is_cgnat());
     if !hello.region.is_empty() {
-        peer_regions
-            .lock()
-            .expect("peer_regions lock")
-            .insert(peer, hello.region.clone());
+        peer_regions.lock_safe().insert(peer, hello.region.clone());
     }
     write_msg(
         send,
@@ -408,10 +400,7 @@ impl PowConfig {
         let key = load_or_create_secret_key(&data_dir.join("secret.key"), c1)?;
         let id = key.public();
         let nonce = load_or_create_nonce(&data_dir.join("pow.nonce"), &id, c2)?;
-        Ok((
-            key,
-            Arc::new(Self { c1, c2, nonce }),
-        ))
+        Ok((key, Arc::new(Self { c1, c2, nonce })))
     }
 }
 

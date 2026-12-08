@@ -1,5 +1,6 @@
 //! Reciprocity-weighted community flagging and provisional pause.
 
+use crate::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -29,7 +30,12 @@ fn flag_payload(video_id: &str, reporter: &[u8; 32], ts_ms: u64) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-pub fn make_flag(secret: &SecretKey, video_id: String, ts_ms: u64, weight_hint: f64) -> FlagReceipt {
+pub fn make_flag(
+    secret: &SecretKey,
+    video_id: String,
+    ts_ms: u64,
+    weight_hint: f64,
+) -> FlagReceipt {
     let reporter = *secret.public().as_bytes();
     let payload = flag_payload(&video_id, &reporter, ts_ms);
     let sig = secret.sign(&payload).to_bytes().to_vec();
@@ -52,7 +58,8 @@ pub fn verify_flag(flag: &FlagReceipt) -> bool {
         return false;
     };
     let payload = flag_payload(&flag.video_id, &flag.reporter, flag.ts_ms);
-    pk.verify(&payload, &Signature::from_bytes(&sig_arr)).is_ok()
+    pk.verify(&payload, &Signature::from_bytes(&sig_arr))
+        .is_ok()
 }
 
 #[derive(Debug, Default)]
@@ -173,11 +180,7 @@ fn hex_id(b: &[u8; 32]) -> String {
 }
 
 /// Apply false-flag penalties after an honest video is UNPAUSEd.
-pub fn penalize_false_flags(
-    ledger: &ReciprocityLedger,
-    flags: &FlagAggregator,
-    video_id: &str,
-) {
+pub fn penalize_false_flags(ledger: &ReciprocityLedger, flags: &FlagAggregator, video_id: &str) {
     for reporter in flags.reporters(video_id) {
         let id = hex_id(&reporter);
         if let Err(err) = ledger.apply_false_flag_penalty(&id) {
@@ -196,10 +199,10 @@ pub fn vanguard_resolve(
     ledger: &ReciprocityLedger,
 ) {
     let (bad, honest) = {
-        let f = flags.lock().expect("flags");
+        let f = flags.lock_safe();
         (f.is_bad(video_id), f.is_honest_review(video_id))
     };
-    let mut vg = vanguard.lock().expect("vanguard");
+    let mut vg = vanguard.lock_safe();
     let seq = vg.state(video_id).seq().saturating_add(1);
     if bad {
         vg.apply_moderation(ModerationKind::Pause, video_id, seq);
@@ -208,7 +211,7 @@ pub fn vanguard_resolve(
     } else if honest {
         vg.apply_moderation(ModerationKind::Unpause, video_id, seq);
         drop(vg);
-        let f = flags.lock().expect("flags");
+        let f = flags.lock_safe();
         penalize_false_flags(ledger, &f, video_id);
     }
 }

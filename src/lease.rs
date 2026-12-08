@@ -18,26 +18,27 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use curve25519_dalek::{
-    constants::RISTRETTO_BASEPOINT_POINT, ristretto::CompressedRistretto, traits::IsIdentity,
-    RistrettoPoint, Scalar,
+    RistrettoPoint, Scalar, constants::RISTRETTO_BASEPOINT_POINT, ristretto::CompressedRistretto,
+    traits::IsIdentity,
 };
 use iroh::{
+    Endpoint, EndpointAddr, PublicKey, SecretKey, Signature,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr, PublicKey, SecretKey, Signature,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::sync::MutexExt;
 use crate::{
     escrow::{self, EscrowShare},
-    manifest::{now_ms, KeyCapsule},
+    manifest::{KeyCapsule, now_ms},
     pow::{read_msg, write_msg},
     vanguard::{HeldShare, SharedVanguard},
 };
@@ -225,10 +226,11 @@ pub fn grant_for_request(
     req: &LeaseRequest,
 ) -> Result<LeaseGrant> {
     let (state, held) = {
-        let vg = vanguard
-            .lock()
-            .map_err(|_| anyhow!("vanguard state poisoned"))?;
-        (vg.state(&req.video_id), vg.get_share(&req.video_id).cloned())
+        let vg = vanguard.lock_safe();
+        (
+            vg.state(&req.video_id),
+            vg.get_share(&req.video_id).cloned(),
+        )
     };
     if !state.allows_playback() {
         bail!("playback not allowed (paused or revoked)");
@@ -268,7 +270,10 @@ pub fn open_grant(
         .filter(|s| *s < capsule.holders.len())
         .ok_or_else(|| anyhow!("grant share index {} out of range", grant.index))?;
     if grant.holder != capsule.holders[slot] {
-        bail!("grant signer is not the capsule holder for share {}", grant.index);
+        bail!(
+            "grant signer is not the capsule holder for share {}",
+            grant.index
+        );
     }
     if grant.exp_ms.saturating_add(LEASE_CLOCK_SKEW_MS) < now {
         bail!("grant expired");
@@ -287,8 +292,17 @@ pub fn open_grant(
         .map_err(|_| anyhow!("grant signature invalid"))?;
 
     let holder_point = decompress(&grant.holder_pub, "holder")?;
-    let key = share_key(&(holder_point * session.secret), &grant.viewer_pub, &grant.holder_pub);
-    let aad = share_aad(&grant.video_id, grant.index, &grant.viewer_pub, &grant.holder_pub);
+    let key = share_key(
+        &(holder_point * session.secret),
+        &grant.viewer_pub,
+        &grant.holder_pub,
+    );
+    let aad = share_aad(
+        &grant.video_id,
+        grant.index,
+        &grant.viewer_pub,
+        &grant.holder_pub,
+    );
     let plain = XChaCha20Poly1305::new((&key).into())
         .decrypt(
             &XNonce::from(grant.nonce),
@@ -453,7 +467,11 @@ pub async fn acquire_content_key(
         .min()
         .unwrap_or(now)
         .min(now.saturating_add(LEASE_TTL_MS));
-    info!("lease acquired video={} valid_for_ms={}", capsule.video_id, exp.saturating_sub(now));
+    info!(
+        "lease acquired video={} valid_for_ms={}",
+        capsule.video_id,
+        exp.saturating_sub(now)
+    );
     Ok((key, exp))
 }
 
@@ -492,8 +510,8 @@ mod tests {
     use super::*;
     use crate::{
         escrow::deal,
-        manifest::{sign_capsule, video_id_for_escrow, CIPHER_XCHACHA},
-        vanguard::{new_shared, ModerationKind},
+        manifest::{CIPHER_XCHACHA, sign_capsule, video_id_for_escrow},
+        vanguard::{ModerationKind, new_shared},
     };
 
     struct Fixture {
@@ -554,7 +572,10 @@ mod tests {
         let f = fixture();
         let s = ViewerSession::new();
         let grants: Vec<_> = [4, 1, 2].iter().map(|i| grant(&f, *i, &s)).collect();
-        assert_eq!(combine_grants(&s, &f.capsule, &grants, now_ms()).unwrap(), f.key);
+        assert_eq!(
+            combine_grants(&s, &f.capsule, &grants, now_ms()).unwrap(),
+            f.key
+        );
     }
 
     #[test]
@@ -622,7 +643,9 @@ mod tests {
         let g = grant(&f, 0, &s);
         let way_later = g.exp_ms + LEASE_CLOCK_SKEW_MS + 1;
         assert!(open_grant(&s, &f.capsule, &g, way_later).is_err());
-        let way_earlier = g.exp_ms.saturating_sub(LEASE_TTL_MS + LEASE_CLOCK_SKEW_MS + 1_000);
+        let way_earlier = g
+            .exp_ms
+            .saturating_sub(LEASE_TTL_MS + LEASE_CLOCK_SKEW_MS + 1_000);
         assert!(open_grant(&s, &f.capsule, &g, way_earlier).is_err());
     }
 
@@ -637,7 +660,15 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                issue_grant(k, &held(&f, i), 0, &f.capsule.video_id, &s.public(), now_ms()).unwrap()
+                issue_grant(
+                    k,
+                    &held(&f, i),
+                    0,
+                    &f.capsule.video_id,
+                    &s.public(),
+                    now_ms(),
+                )
+                .unwrap()
             })
             .collect();
         for g in &grants {
@@ -659,8 +690,15 @@ mod tests {
                     share: other.shares[i].clone(),
                     capsule: f.capsule.clone(),
                 };
-                issue_grant(&f.holder_keys[i], &bogus, 0, &f.capsule.video_id, &s.public(), now_ms())
-                    .unwrap()
+                issue_grant(
+                    &f.holder_keys[i],
+                    &bogus,
+                    0,
+                    &f.capsule.video_id,
+                    &s.public(),
+                    now_ms(),
+                )
+                .unwrap()
             })
             .collect();
         for g in &grants {
@@ -678,17 +716,22 @@ mod tests {
             share: other.shares[0].clone(),
             capsule: f.capsule.clone(),
         };
-        let mut grants = vec![issue_grant(
-            &f.holder_keys[0],
-            &bad,
-            0,
-            &f.capsule.video_id,
-            &s.public(),
-            now_ms(),
-        )
-        .unwrap()];
+        let mut grants = vec![
+            issue_grant(
+                &f.holder_keys[0],
+                &bad,
+                0,
+                &f.capsule.video_id,
+                &s.public(),
+                now_ms(),
+            )
+            .unwrap(),
+        ];
         grants.extend([1, 2, 3].iter().map(|i| grant(&f, *i, &s)));
-        assert_eq!(combine_grants(&s, &f.capsule, &grants, now_ms()).unwrap(), f.key);
+        assert_eq!(
+            combine_grants(&s, &f.capsule, &grants, now_ms()).unwrap(),
+            f.key
+        );
     }
 
     #[test]
@@ -705,9 +748,11 @@ mod tests {
         let f = fixture();
         let s = ViewerSession::new();
         let vg = new_shared(true, 3);
-        vg.lock()
-            .unwrap()
-            .store_share(f.capsule.video_id.clone(), f.shares[0].clone(), f.capsule.clone());
+        vg.lock().unwrap().store_share(
+            f.capsule.video_id.clone(),
+            f.shares[0].clone(),
+            f.capsule.clone(),
+        );
         let req = s.request(&f.capsule.video_id);
 
         // Active: granted, and the grant opens.
@@ -715,17 +760,25 @@ mod tests {
         open_grant(&s, &f.capsule, &g, now_ms()).unwrap();
 
         // Paused: refused; unpaused: served again.
-        vg.lock().unwrap().apply_moderation(ModerationKind::Pause, &f.capsule.video_id, 1);
+        vg.lock()
+            .unwrap()
+            .apply_moderation(ModerationKind::Pause, &f.capsule.video_id, 1);
         assert!(grant_for_request(&f.holder_keys[0], &vg, &req).is_err());
-        vg.lock().unwrap().apply_moderation(ModerationKind::Unpause, &f.capsule.video_id, 2);
+        vg.lock()
+            .unwrap()
+            .apply_moderation(ModerationKind::Unpause, &f.capsule.video_id, 2);
         let g = grant_for_request(&f.holder_keys[0], &vg, &req).unwrap();
         assert_eq!(g.seq, 2);
 
         // Revoked: refused forever, and the share is shredded.
-        vg.lock().unwrap().apply_moderation(ModerationKind::Revoke, &f.capsule.video_id, 3);
+        vg.lock()
+            .unwrap()
+            .apply_moderation(ModerationKind::Revoke, &f.capsule.video_id, 3);
         assert!(grant_for_request(&f.holder_keys[0], &vg, &req).is_err());
         assert!(vg.lock().unwrap().get_share(&f.capsule.video_id).is_none());
-        vg.lock().unwrap().apply_moderation(ModerationKind::Unpause, &f.capsule.video_id, 4);
+        vg.lock()
+            .unwrap()
+            .apply_moderation(ModerationKind::Unpause, &f.capsule.video_id, 4);
         assert!(
             grant_for_request(&f.holder_keys[0], &vg, &req).is_err(),
             "a shredded share cannot come back by unpausing"
