@@ -45,6 +45,7 @@ pub fn config(dir: PathBuf, vanguard: bool) -> NodeConfig {
         work_first: false,
         pow_c1: 0,
         pow_c2: 0,
+        pow_hasher: "blake3".into(),
         nat: NatKind::Public,
         relay_mode: GraftRelayMode::Swarm,
         relay_http: None,

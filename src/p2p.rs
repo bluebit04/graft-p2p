@@ -40,9 +40,10 @@ use crate::{
     lease::{self, HolderDirectory, LEASE_ALPN, LeaseProtocol},
     moderation::{self, SharedFlags},
     pex::{self, PEX_ALPN, PexProtocol},
-    pow::{self, ID_ALPN, IdentityProtocol, PowConfig},
+    pow::{self, ID_ALPN, IdentityProtocol, PowConfig, PowHasher},
     reciprocity::{PeerLedgerStatus, ReciprocityLedger},
     relay::{self, RELAY_ALPN, RelayProtocol},
+    reputation::{FlowReport, MAX_REPORTS, ReputationView},
     storage::{BlobStorage, PinInfo},
     vanguard::{self, DEFAULT_THRESHOLD, SharedVanguard},
     whisper::{self, WHISPER_ALPN, WhisperProtocol},
@@ -129,6 +130,8 @@ pub struct NodeConfig {
     pub pow_c1: u32,
     /// Dynamic PoW leading-zero bits (BLAKE3(NodeId||nonce)).
     pub pow_c2: u32,
+    /// Dynamic PoW hasher name (`blake3` or `argon2id`).
+    pub pow_hasher: String,
     pub nat: NatKind,
     pub relay_mode: GraftRelayMode,
     /// Dedicated external relay HTTP base (discover ticket from /status).
@@ -418,6 +421,8 @@ pub struct Node {
     /// Serializes lease acquisition so a burst of segment requests asks the
     /// holders once.
     key_fetch: tokio::sync::Mutex<()>,
+    /// Subjective BarterCast graph (local ledger + gossip).
+    reputation: Arc<Mutex<ReputationView>>,
 }
 
 impl Node {
@@ -428,7 +433,9 @@ impl Node {
         let work_dir = config.data_dir.join("compute");
         std::fs::create_dir_all(&work_dir)?;
 
-        let (secret_key, pow) = PowConfig::load(&config.data_dir, config.pow_c1, config.pow_c2)?;
+        let hasher = PowHasher::parse(&config.pow_hasher).unwrap_or(PowHasher::Blake3);
+        let (secret_key, pow) =
+            PowConfig::load(&config.data_dir, config.pow_c1, config.pow_c2, hasher)?;
         let storage = Arc::new(BlobStorage::open(&config.data_dir, config.quota_mb).await?);
         let ledger = Arc::new(ReciprocityLedger::open(&config.data_dir)?);
         let known_peers = Arc::new(Mutex::new(BTreeSet::new()));
@@ -514,6 +521,7 @@ impl Node {
             pow.nonce,
             pow.c1,
             pow.c2,
+            pow.hasher,
             local_cgnat,
             config.region.clone(),
             local_quic_addr.clone(),
@@ -525,6 +533,8 @@ impl Node {
         );
         let content_announces: crate::whisper::SharedAnnounces =
             Arc::new(Mutex::new(HashMap::new()));
+        let reputation: crate::whisper::SharedReputation =
+            Arc::new(Mutex::new(ReputationView::new()));
         let whisper = WhisperProtocol::new(
             ledger.clone(),
             priority_audit.clone(),
@@ -532,6 +542,7 @@ impl Node {
             flags.clone(),
             config.max_debt_bytes,
             content_announces.clone(),
+            reputation.clone(),
             *local_id.as_bytes(),
         );
         let lease_proto = LeaseProtocol::new(endpoint.secret_key().clone(), vanguard.clone());
@@ -608,6 +619,7 @@ impl Node {
             seeding_paused,
             key_cache: Arc::new(Mutex::new(HashMap::new())),
             key_fetch: tokio::sync::Mutex::new(()),
+            reputation,
         };
 
         // Background work-first onboarding worker.
@@ -2065,7 +2077,7 @@ impl Node {
             .into_iter()
             .filter(|(id, _)| *id != self_id)
             .filter(|(id, _)| assigned.contains(&id.to_string()))
-            .filter(|(id, _)| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
+            .filter(|(id, _)| self.is_reputable_peer(id))
             .collect();
 
         let priority_pool: Vec<_> = pool
@@ -2149,6 +2161,7 @@ impl Node {
             &self.pow.nonce,
             self.pow.c1,
             self.pow.c2,
+            self.pow.hasher,
             self.nat.is_cgnat(),
             &self.region,
             &local_quic,
@@ -2486,7 +2499,7 @@ impl Node {
             .filter(|(id, _)| *id != self_id && *id != exclude)
             .filter(|(id, _)| !priority.contains(id))
             .filter(|(id, _)| !timed_out.contains(id))
-            .filter(|(id, _)| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
+            .filter(|(id, _)| self.is_reputable_peer(id))
             .collect();
         if targets.is_empty() {
             sim_warn!("sim_event heal_pull fail hash={hash} reason=no_healthy_peer");
@@ -2693,6 +2706,85 @@ impl Node {
         for _ in 0..failed {
             self.counters.inc("announce.failed");
         }
+        // Piggy-back BarterCast edge gossip on the same fanout.
+        let _ = self.gossip_reputation().await;
+        Ok(())
+    }
+
+    /// Refresh the subjective reputation graph from the local ledger and return
+    /// a gossip payload of the strongest edges.
+    pub fn reputation_gossip(&self) -> Vec<FlowReport> {
+        let self_id = *self.endpoint().id().as_bytes();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut view = self.reputation.lock_safe();
+        if let Ok(rows) = self.ledger.list_peers() {
+            for row in rows {
+                let Ok(bytes) = hex::decode(&row.node_id) else {
+                    continue;
+                };
+                if bytes.len() != 32 {
+                    continue;
+                }
+                let mut peer = [0u8; 32];
+                peer.copy_from_slice(&bytes);
+                if row.bytes_served > 0 {
+                    view.observe(self_id, peer, row.bytes_served, now);
+                }
+                if row.bytes_received > 0 {
+                    view.observe(peer, self_id, row.bytes_received, now);
+                }
+            }
+        }
+        view.gossip_payload(&self_id, MAX_REPORTS)
+    }
+
+    /// Blend BarterCast score into the peer's trust for gating decisions.
+    /// A cold-start leech (negative flow) is treated as lower-trust; a transitive
+    /// contributor can clear the soft threshold even with a default ledger score.
+    pub fn effective_trust(&self, peer_id: &iroh::EndpointId) -> u64 {
+        let ledger = self
+            .ledger
+            .peer_snapshot(&peer_id.to_string())
+            .map(|s| s.trust_score)
+            .unwrap_or(50);
+        let self_id = *self.endpoint().id().as_bytes();
+        let peer = *peer_id.as_bytes();
+        let rep = self.reputation.lock_safe().trust_units(&self_id, &peer);
+        // 70% ledger, 30% BarterCast — keeps audit-driven trust primary.
+        ((ledger * 7) + (rep * 3)) / 10
+    }
+
+    pub fn ingest_flow_reports(&self, reports: &[FlowReport]) {
+        self.reputation.lock_safe().ingest_reports(reports);
+    }
+
+    /// True when the peer is not throttled and has non-trivial effective trust.
+    fn is_reputable_peer(&self, id: &EndpointId) -> bool {
+        if self.ledger.is_throttled(&id.to_string()).unwrap_or(true) {
+            return false;
+        }
+        self.effective_trust(id) >= 25
+    }
+
+    /// Push a bounded set of flow reports to currently connected peers.
+    pub async fn gossip_reputation(&self) -> Result<()> {
+        let reports = self.reputation_gossip();
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        let env = crate::whisper::WhisperEnvelope::FlowReports(reports);
+        for addr in peers.into_iter().take(16) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::whisper::send_envelope(self.endpoint(), addr, env.clone()),
+            )
+            .await;
+        }
+        self.counters.inc("reputation.gossip");
         Ok(())
     }
 
@@ -2815,7 +2907,7 @@ impl Node {
         ids.sort();
         ids.into_iter()
             .filter(|id| *id != self.endpoint_id())
-            .filter(|id| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
+            .filter(|id| self.is_reputable_peer(id))
             .filter_map(|id| addrs.get(&id).map(|a| (id, a.clone())))
             .collect()
     }

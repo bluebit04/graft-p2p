@@ -37,6 +37,7 @@ pub mod pex;
 pub mod pow;
 pub mod reciprocity;
 pub mod relay;
+pub mod reputation;
 #[cfg(feature = "sim")]
 pub mod sim_driver;
 pub mod storage;
