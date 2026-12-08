@@ -1,15 +1,29 @@
-//! Axum control plane: JSON API and HLS decrypt/serve (browser SPA parked).
+//! Axum HTTP surfaces.
+//!
+//! Two listeners with very different trust:
+//!
+//! * [`serve`] (`--bind:--http-port`, reachable by peers) exposes only a
+//!   read-only, sanitized `GET /status` and `POST /connect` for bootstrap
+//!   discovery. Nothing here can publish, fetch, audit or read the library.
+//! * [`serve_listen`] (`--http-listen`, loopback by default) is the control
+//!   plane: JSON API, publishing, HLS decrypt/serve. Every request must pass
+//!   [`guard`]: a `Host` allowlist (DNS-rebinding defence), an `Origin`
+//!   allowlist (CSRF defence) and a bearer token read from
+//!   `<data-dir>/control.token` (mode 0600). Media players that cannot set
+//!   headers may use `?token=` on `GET` requests for media paths only.
 
 use std::{
     net::{IpAddr, SocketAddr},
+    path::Path as FsPath,
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, StatusCode},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -32,6 +46,236 @@ use crate::{
 #[derive(Clone)]
 struct AppState {
     node: Arc<Node>,
+    /// Control token; appended to playlist URIs so media players stay
+    /// authenticated. Empty on the public listener.
+    token: Arc<str>,
+}
+
+/// Name of the control token file inside the node data directory.
+pub const CONTROL_TOKEN_FILE: &str = "control.token";
+
+/// Load the control token from `<data_dir>/control.token`, creating it (32
+/// random bytes, hex, mode 0600) if missing or malformed.
+pub fn load_or_create_token(data_dir: &FsPath) -> Result<String> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let path = data_dir.join(CONTROL_TOKEN_FILE);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let t = existing.trim();
+        if t.len() >= 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(t.to_string());
+        }
+    }
+    let raw: [u8; 32] = rand::random();
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    write_private(&path, token.as_bytes())?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn write_private(path: &FsPath, bytes: &[u8]) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    f.write_all(bytes)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &FsPath, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+/// Request screening for the control plane.
+#[derive(Clone)]
+struct Guard {
+    token_hash: blake3::Hash,
+    hosts: Arc<Vec<String>>,
+    origins: Arc<Vec<String>>,
+}
+
+impl Guard {
+    fn new(token: &str, port: u16) -> Self {
+        let mut hosts: Vec<String> = ["127.0.0.1", "localhost", "[::1]", "::1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut origins: Vec<String> = [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+            "tauri://localhost".to_string(),
+            "http://tauri.localhost".to_string(),
+            "https://tauri.localhost".to_string(),
+        ]
+        .into();
+        // Deployments behind a reverse proxy can extend the allowlists.
+        for h in env_list("GRAFT_CONTROL_EXTRA_HOSTS") {
+            hosts.push(h.to_ascii_lowercase());
+        }
+        origins.extend(env_list("GRAFT_CONTROL_EXTRA_ORIGINS"));
+        Self {
+            token_hash: blake3::hash(token.as_bytes()),
+            hosts: Arc::new(hosts),
+            origins: Arc::new(origins),
+        }
+    }
+
+    fn host_allowed(&self, host_header: &str) -> bool {
+        let host = host_header.trim().to_ascii_lowercase();
+        let name = if let Some(rest) = host.strip_prefix('[') {
+            // [::1]:7101
+            match rest.split_once(']') {
+                Some((v6, _)) => format!("[{v6}]"),
+                None => return false,
+            }
+        } else {
+            host.split(':').next().unwrap_or("").to_string()
+        };
+        self.hosts.iter().any(|h| *h == name)
+    }
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        self.origins.iter().any(|o| o == origin)
+    }
+
+    fn token_ok(&self, presented: &str) -> bool {
+        // blake3::Hash equality is constant-time.
+        blake3::hash(presented.as_bytes()) == self.token_hash
+    }
+}
+
+fn env_list(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn reject(status: StatusCode, message: &str) -> Response {
+    let mut resp = (status, Json(json!({ "error": message }))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+    }
+    resp
+}
+
+/// Query-string tokens are accepted only for media GETs, where players cannot
+/// attach headers.
+fn query_token_allowed(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && (path.starts_with("/graft/") || path.starts_with("/blob/") || path.starts_with("/watch/"))
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("token="))
+}
+
+async fn guard(State(g): State<Guard>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    // 1. Host allowlist: a DNS-rebinding page reaches us with its own Host.
+    match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+        Some(h) if g.host_allowed(h) => {}
+        _ => return reject(StatusCode::FORBIDDEN, "host not allowed"),
+    }
+    // 2. Origin allowlist: browsers always send Origin on cross-origin and on
+    //    non-GET requests. A foreign origin is never acceptable, even with a
+    //    valid token. Requests without Origin come from non-browser clients
+    //    and must authenticate with the token.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        match origin.to_str() {
+            Ok(o) if g.origin_allowed(o) => {}
+            _ => return reject(StatusCode::FORBIDDEN, "origin not allowed"),
+        }
+    }
+    // 3. Bearer token (the service-info root is the only public path).
+    if req.uri().path() == "/" && req.method() == Method::GET {
+        return next.run(req).await;
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let presented = bearer.or_else(|| {
+        if query_token_allowed(req.method(), req.uri().path()) {
+            query_token(req.uri().query())
+        } else {
+            None
+        }
+    });
+    match presented {
+        Some(t) if g.token_ok(t) => next.run(req).await,
+        _ => reject(StatusCode::UNAUTHORIZED, "missing or invalid control token"),
+    }
+}
+
+/// Bound concurrent work on the peer-reachable listener.
+async fn shed_load(
+    State(sem): State<Arc<tokio::sync::Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match sem.try_acquire() {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => reject(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+    }
+}
+
+/// Append `?token=` to every URI line of an HLS playlist so players that fetch
+/// segments without our headers stay authenticated.
+fn tokenize_playlist(body: String, token: &str) -> String {
+    if token.is_empty() {
+        return body;
+    }
+    let mut out = String::with_capacity(body.len() + 80);
+    for line in body.lines() {
+        out.push_str(line);
+        if !line.is_empty() && !line.starts_with('#') {
+            out.push(if line.contains('?') { '&' } else { '?' });
+            out.push_str("token=");
+            out.push_str(token);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Peer-facing router: only what bootstrap discovery needs.
+fn public_router(state: AppState) -> Router {
+    Router::new()
+        .route("/status", get(public_status))
+        .route(
+            "/connect",
+            post(connect).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(16)),
+            shed_load,
+        ))
+}
+
+/// `/status` for peers: tickets, pins and vanguards, without our ledger or
+/// storage accounting.
+async fn public_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let status = state.node.status().map_err(ApiError::from)?;
+    let mut v = serde_json::to_value(status).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+    if let Some(obj) = v.as_object_mut() {
+        for k in ["ledger", "used_bytes", "quota_bytes", "max_debt_bytes"] {
+            obj.remove(k);
+        }
+    }
+    Ok(Json(v))
 }
 
 fn api_router(state: AppState) -> Router {
@@ -74,32 +318,50 @@ fn api_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Bind the control HTTP server on `{bind}:{http_port}`.
+/// Bind the peer-facing discovery server on `{bind}:{http_port}`
+/// (`GET /status`, `POST /connect` only).
 pub async fn serve(node: Arc<Node>, bind: IpAddr, http_port: u16) -> Result<()> {
-    let state = AppState { node };
-    let app = api_router(state);
+    let state = AppState {
+        node,
+        token: Arc::from(""),
+    };
+    let app = public_router(state);
     let addr = SocketAddr::new(bind, http_port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind http {addr}"))?;
-    info!("http gateway listening on http://{addr}");
+    info!("peer discovery http on http://{addr} (status + connect only)");
     axum::serve(listener, app)
         .await
         .context("http server error")?;
     Ok(())
 }
 
-/// Optional second bind (e.g. `--http-listen 127.0.0.1:7101`) with the same API router.
+/// Bind the authenticated control plane (e.g. `--http-listen 127.0.0.1:7101`).
+///
+/// Refuses non-loopback addresses unless `GRAFT_CONTROL_ALLOW_REMOTE=1`.
 pub async fn serve_listen(node: Arc<Node>, http_listen: String) -> Result<()> {
-    let state = AppState { node };
-    let app = api_router(state);
     let addr: SocketAddr = http_listen
         .parse()
         .with_context(|| format!("parse --http-listen {http_listen}"))?;
+    if !addr.ip().is_loopback() && std::env::var("GRAFT_CONTROL_ALLOW_REMOTE").as_deref() != Ok("1")
+    {
+        anyhow::bail!(
+            "--http-listen {addr} is not loopback; the control plane is token-protected but \
+             should not be exposed. Set GRAFT_CONTROL_ALLOW_REMOTE=1 to override."
+        );
+    }
+    let token = load_or_create_token(node.data_dir())?;
+    let guard_cfg = Guard::new(&token, addr.port());
+    let state = AppState {
+        node,
+        token: Arc::from(token.as_str()),
+    };
+    let app = api_router(state).layer(middleware::from_fn_with_state(guard_cfg, guard));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind http-listen {addr}"))?;
-    info!("http gateway (listen) on http://{addr}");
+    info!("control plane on http://{addr} (token in {CONTROL_TOKEN_FILE})");
     axum::serve(listener, app)
         .await
         .context("http-listen server error")?;
@@ -342,7 +604,7 @@ async fn graft_playlist(
         Ok(body) => Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-            .body(Body::from(body))
+            .body(Body::from(tokenize_playlist(body, &state.token)))
             .unwrap()),
         Err(err) => graft_err(err),
     }
@@ -577,7 +839,7 @@ async fn watch_playlist(
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-                .body(Body::from(body))
+                .body(Body::from(tokenize_playlist(body, &state.token)))
                 .unwrap());
         }
         if !state.node.playback_allowed(&manifest.video_id) {
@@ -591,7 +853,7 @@ async fn watch_playlist(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
-        .body(Body::from(body))
+        .body(Body::from(tokenize_playlist(body, &state.token)))
         .unwrap())
 }
 

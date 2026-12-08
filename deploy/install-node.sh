@@ -46,4 +46,5 @@ systemctl daemon-reload
 systemctl enable graft.service
 systemctl restart graft.service
 systemctl --no-pager --full status graft.service || true
-echo "installed. check: curl -sf http://127.0.0.1:7101/api/node"
+echo "installed. check: curl -sf http://127.0.0.1:5101/status"
+echo "control plane (loopback :7101) token: /var/lib/graft/control.token (owner-only)"

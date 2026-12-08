@@ -29,6 +29,9 @@ struct Running {
 pub struct NodeHandle {
     running: tokio::sync::Mutex<Option<Running>>,
     media_base: Mutex<String>,
+    /// Control-plane bearer token (also the media `?token=`); never leaves
+    /// this process except as part of loopback media URLs.
+    media_token: Mutex<String>,
 }
 
 impl NodeHandle {
@@ -36,11 +39,21 @@ impl NodeHandle {
         Self {
             running: tokio::sync::Mutex::new(None),
             media_base: Mutex::new("http://127.0.0.1:7101".into()),
+            media_token: Mutex::new(String::new()),
         }
     }
 
     pub fn media_base(&self) -> String {
         self.media_base.lock().clone()
+    }
+
+    pub fn media_token(&self) -> String {
+        self.media_token.lock().clone()
+    }
+
+    /// `{base}{path}?token=…` for loopback media (players cannot send headers).
+    pub fn media_url(&self, path: &str) -> String {
+        format!("{}{path}?token={}", self.media_base(), self.media_token())
     }
 
     pub async fn node(&self) -> Result<Arc<Node>> {
@@ -61,6 +74,7 @@ impl NodeHandle {
 
         let node = Node::start(config).await.context("Node::start")?;
         let node = Arc::new(node);
+        let token = gateway::load_or_create_token(node.data_dir()).context("control token")?;
         let media_task = tokio::spawn(gateway::serve_listen(node.clone(), listen));
         // Give the listener a moment; fail fast if it already exited.
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -73,6 +87,7 @@ impl NodeHandle {
         }
 
         *self.media_base.lock() = media_base.clone();
+        *self.media_token.lock() = token;
         *self.running.lock().await = Some(Running { node, media_task });
         info!("in-process graft node ready media={media_base}");
         Ok(())

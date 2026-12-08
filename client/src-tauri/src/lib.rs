@@ -83,6 +83,7 @@ pub fn run() {
             commands::pick_directory,
             commands::copy_ticket,
             commands::gateway_base,
+            commands::gateway_token,
             commands::player_load,
             commands::player_play,
             commands::player_pause,
@@ -127,12 +128,11 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                         let st = handle.state::<AppState>();
-                        let base = st.node.media_base();
                         if let Err(err) = st.player.set_bounds(220, 48, 960, 540) {
                             tracing::error!("auto-watch bounds: {err:#}");
                             return;
                         }
-                        let url = format!("{base}/graft/{id}/playlist.m3u8");
+                        let url = st.node.media_url(&format!("/graft/{id}/playlist.m3u8"));
                         if let Err(err) = st.player.load(&url) {
                             tracing::error!("auto-watch load: {err:#}");
                             return;

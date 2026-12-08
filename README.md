@@ -96,7 +96,8 @@ cd graft-p2p   # the cloned repository
 cargo build --release
 ./target/release/graft --help
 
-# Start a node (defaults: QUIC 4101/udp, control HTTP 5101, gateway 127.0.0.1:7101)
+# Start a node (defaults: QUIC 4101/udp, peer discovery HTTP 5101, token-protected
+# control plane on 127.0.0.1:7101; the token is in <data-dir>/control.token)
 ./target/release/graft --data-dir ./data --quota-mb 1024
 
 # Join an existing node using its EndpointTicket (shown by /status)

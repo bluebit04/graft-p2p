@@ -145,7 +145,8 @@ struct Cli {
     #[arg(long, default_value = "unknown", global = true)]
     region: String,
 
-    /// Bind address for the SPA/API gateway (default 127.0.0.1:7101).
+    /// Bind address for the token-protected control plane (SPA/API/playback). Loopback only
+    /// unless GRAFT_CONTROL_ALLOW_REMOTE=1; token lives in <data-dir>/control.token.
     #[arg(long, default_value = "127.0.0.1:7101")]
     http_listen: String,
 }

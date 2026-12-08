@@ -14,14 +14,14 @@
   "node10": {
     "nat": "public",
     "region": "na-east",
-    "role": "honest",
-    "tier": "lossy"
+    "role": "churn",
+    "tier": "cable"
   },
   "node11": {
-    "nat": "cgnat",
+    "nat": "public",
     "region": "na-west",
     "role": "honest",
-    "tier": "cable"
+    "tier": "fiber"
   },
   "node12": {
     "nat": "public",
@@ -30,28 +30,28 @@
     "tier": "fiber"
   },
   "node13": {
-    "nat": "public",
+    "nat": "cgnat",
     "region": "na-east",
     "role": "honest",
-    "tier": "cable"
+    "tier": "fiber"
   },
   "node14": {
     "nat": "public",
     "region": "na-west",
-    "role": "honest",
+    "role": "churn",
     "tier": "cable"
   },
   "node15": {
-    "nat": "cgnat",
+    "nat": "public",
     "region": "na-west",
     "role": "honest",
-    "tier": "fiber"
+    "tier": "cable"
   },
   "node16": {
     "nat": "public",
     "region": "na-east",
     "role": "honest",
-    "tier": "cable"
+    "tier": "lossy"
   },
   "node17": {
     "nat": "public",
@@ -62,19 +62,79 @@
   "node18": {
     "nat": "public",
     "region": "apac",
-    "role": "churn",
+    "role": "honest",
     "tier": "fiber"
   },
   "node19": {
     "nat": "public",
     "region": "eu",
     "role": "honest",
-    "tier": "cable"
+    "tier": "lossy"
   },
   "node2": {
     "nat": "public",
     "region": "na-east",
     "role": "seed",
+    "tier": "fiber"
+  },
+  "node20": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node21": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node22": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node23": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node24": {
+    "nat": "cgnat",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node25": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node26": {
+    "nat": "cgnat",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node27": {
+    "nat": "public",
+    "region": "eu",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node28": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node29": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
     "tier": "fiber"
   },
   "node3": {
@@ -83,40 +143,160 @@
     "role": "seed",
     "tier": "fiber"
   },
+  "node30": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node31": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "churn",
+    "tier": "lossy"
+  },
+  "node32": {
+    "nat": "public",
+    "region": "apac",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node33": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node34": {
+    "nat": "public",
+    "region": "apac",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node35": {
+    "nat": "cgnat",
+    "region": "eu",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node36": {
+    "nat": "public",
+    "region": "apac",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node37": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node38": {
+    "nat": "cgnat",
+    "region": "apac",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node39": {
+    "nat": "public",
+    "region": "eu",
+    "role": "honest",
+    "tier": "fiber"
+  },
   "node4": {
     "nat": "public",
     "region": "na-west",
     "role": "seed",
     "tier": "fiber"
   },
-  "node5": {
-    "nat": "public",
+  "node40": {
+    "nat": "cgnat",
     "region": "apac",
-    "role": "churn",
-    "tier": "fiber"
+    "role": "honest",
+    "tier": "cable"
   },
-  "node6": {
-    "nat": "public",
-    "region": "eu",
-    "role": "churn",
-    "tier": "fiber"
-  },
-  "node7": {
+  "node41": {
     "nat": "public",
     "region": "apac",
     "role": "honest",
-    "tier": "lossy"
+    "tier": "cable"
   },
-  "node8": {
+  "node42": {
+    "nat": "public",
+    "region": "eu",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node43": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node44": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node45": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node46": {
+    "nat": "public",
+    "region": "eu",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node47": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node48": {
     "nat": "public",
     "region": "na-west",
     "role": "honest",
     "tier": "cable"
   },
-  "node9": {
+  "node49": {
     "nat": "public",
     "region": "apac",
     "role": "churn",
     "tier": "fiber"
+  },
+  "node5": {
+    "nat": "public",
+    "region": "apac",
+    "role": "churn",
+    "tier": "cable"
+  },
+  "node6": {
+    "nat": "public",
+    "region": "eu",
+    "role": "churn",
+    "tier": "cable"
+  },
+  "node7": {
+    "nat": "cgnat",
+    "region": "apac",
+    "role": "bad_uploader",
+    "tier": "fiber"
+  },
+  "node8": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node9": {
+    "nat": "public",
+    "region": "apac",
+    "role": "honest",
+    "tier": "cable"
   }
 }

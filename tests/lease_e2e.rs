@@ -4,62 +4,17 @@
 //! (threshold 3). Viewers must obtain the content key from the holders over
 //! `/graft/lease/1`; moderation on the holders must take it away.
 
-use std::{net::IpAddr, path::PathBuf, process::Command, time::Duration};
+mod common;
+
+use std::{process::Command, time::Duration};
 
 use bytes::Bytes;
 use graft::{
     compute::PublishMeta,
     vanguard::{ModerationKind, SharedVanguard},
-    GraftRelayMode, NatKind, Node, NodeConfig,
+    Node,
 };
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_tcp_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn config(dir: PathBuf, vanguard: bool) -> NodeConfig {
-    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-    NodeConfig {
-        port: free_udp_port(),
-        http_port: free_tcp_port(),
-        bind: loopback,
-        advertise: loopback,
-        no_relay: true,
-        data_dir: dir,
-        quota_mb: 256,
-        max_debt_bytes: 64 * 1024 * 1024,
-        peers: Vec::new(),
-        leech: false,
-        corruptor: false,
-        sybil_leech: false,
-        work_first: false,
-        pow_c1: 0,
-        pow_c2: 0,
-        nat: NatKind::Public,
-        relay_mode: GraftRelayMode::Swarm,
-        relay_http: None,
-        relay_server_only: false,
-        vanguard,
-        vanguard_threshold: 3,
-        flag_threshold: 3.0,
-        bad_uploader: false,
-        brigader: false,
-        region: "test".into(),
-        http_listen: format!("127.0.0.1:{}", free_tcp_port()),
-    }
-}
+use common::config;
 
 fn make_test_video(path: &std::path::Path) {
     let status = Command::new("ffmpeg")

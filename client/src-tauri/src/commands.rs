@@ -222,6 +222,12 @@ pub async fn gateway_base(state: State<'_, AppState>) -> Result<String, String> 
     Ok(state.node.media_base())
 }
 
+/// Bearer token for loopback media URLs (`?token=`); see `graft::gateway`.
+#[tauri::command]
+pub async fn gateway_token(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.node.media_token())
+}
+
 #[tauri::command]
 pub async fn player_load(state: State<'_, AppState>, url: String) -> Result<(), String> {
     state.player.load(&url).map_err(map_err)

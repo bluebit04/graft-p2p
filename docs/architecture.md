@@ -77,7 +77,7 @@ node inside the app.
 | `src/whisper.rs` | Small gossip channel (`/graft/whisper/1`) for audit mismatches, moderation, flags and escrow. |
 | `src/pex.rs` | Bounded peer exchange (`/graft/pex/1`) that grows the mesh toward `--target-peers`. |
 | `src/relay.rs` | Application-layer circuit relay (`/graft/relay/1`) for CGNAT-to-CGNAT paths. |
-| `src/gateway.rs` | Axum control plane: JSON API, HLS decryption and serving. Loopback by default. |
+| `src/gateway.rs` | Two Axum listeners: a minimal peer-facing discovery server and the token-protected loopback control plane (JSON API, HLS decryption and serving). |
 | `src/sim_driver.rs` | In-process autonomous workload used by the Shadow simulations. |
 | `client/` | Tauri v2 desktop app (TypeScript UI, Rust shell, embedded libVLC). |
 | `sim/` | Shadow topology generator, result parser, fixtures. |
@@ -185,6 +185,32 @@ holders pausing (n - threshold + 1) is enough to deny the key.
 Known limitations: the escrow is only as strong as the vanguard set, the
 vanguard set is currently configured rather than elected, and none of this has
 been independently reviewed.
+
+## Control plane and local API security
+
+There are two HTTP listeners (`src/gateway.rs`):
+
+- **Peer discovery** (`--bind:--http-port`, default 5101) serves only
+  `GET /status` (tickets, pins, vanguards; no reciprocity ledger or storage
+  accounting) and `POST /connect` (small body, bounded concurrency). Publishing,
+  importing, fetching, auditing and library access do not exist on it.
+- **Control plane** (`--http-listen`, default `127.0.0.1:7101`) carries the
+  JSON API, publishing and HLS playback. It refuses to bind a non-loopback
+  address unless `GRAFT_CONTROL_ALLOW_REMOTE=1`, and every request passes:
+  1. a `Host` allowlist (`127.0.0.1`, `localhost`, `[::1]`; extendable with
+     `GRAFT_CONTROL_EXTRA_HOSTS`) so a DNS-rebinding page is refused;
+  2. an `Origin` allowlist (the gateway's own origin and the desktop shell's
+     `tauri://localhost`; extendable with `GRAFT_CONTROL_EXTRA_ORIGINS`), applied
+     to every method, so cross-site pages cannot read or drive the API;
+  3. a bearer token read from `<data-dir>/control.token` (32 random bytes,
+     hex, mode 0600, created on first start). Requests without `Origin`
+     (curl, scripts) must send `Authorization: Bearer <token>`. Media players
+     and `<img>` cannot set headers, so `GET /graft/*`, `/blob/*` and `/watch/*`
+     also accept `?token=`; served playlists carry the token on their segment
+     URIs.
+
+The desktop app reads the token in-process and passes it to its player and
+thumbnails; its webview runs under a restrictive Content-Security-Policy.
 
 ## Distributed transcoding
 
