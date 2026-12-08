@@ -182,6 +182,36 @@ impl BlobStorage {
             .map_err(|e| anyhow::anyhow!("get_bytes failed for {hash}: {e}"))
     }
 
+    /// Read an exact byte range, classifying failures so audits can tell "I do not have this
+    /// blob" from "the store failed".
+    pub async fn read_range_classified(
+        &self,
+        hash: Hash,
+        offset: u64,
+        length: u64,
+    ) -> Result<Bytes, RangeError> {
+        match self.read_range(hash, offset, length).await {
+            Ok(b) => Ok(b),
+            Err(err) => {
+                let unexpected_eof = err.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+                });
+                let io_not_found = err.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+                if self.pinned_size(hash).ok().flatten().is_none() || io_not_found {
+                    Err(RangeError::NotFound)
+                } else if unexpected_eof {
+                    Err(RangeError::ShortRead)
+                } else {
+                    Err(RangeError::Io(err))
+                }
+            }
+        }
+    }
+
     /// Read an exact byte range from a local blob.
     pub async fn read_range(&self, hash: Hash, offset: u64, length: u64) -> Result<Bytes> {
         if length == 0 {
@@ -307,6 +337,17 @@ impl BlobStorage {
         }
         Ok(())
     }
+}
+
+/// Why a ranged read failed.
+#[derive(Debug)]
+pub enum RangeError {
+    /// The blob is not held locally.
+    NotFound,
+    /// The blob is held but shorter than the requested range.
+    ShortRead,
+    /// The store or filesystem failed.
+    Io(anyhow::Error),
 }
 
 /// Pin ledger entry.

@@ -5,6 +5,14 @@ use std::{net::IpAddr, path::PathBuf};
 
 use graft::{GraftRelayMode, NatKind, NodeConfig};
 
+/// Route `tracing` output to the test harness when `RUST_LOG` is set.
+pub fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
 pub fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()

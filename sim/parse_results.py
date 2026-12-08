@@ -181,6 +181,11 @@ def main() -> int:
                 c["whisper_sent"] += 1
             if "sim_event whisper_acted " in line:
                 c["whisper_acted"] += 1
+            if "sim_event audit_outcome " in line:
+                om = re.search(r"outcome=(\w+)", line)
+                rm = re.search(r"reason=(\w+)", line)
+                if om:
+                    c[f"audit_outcome.{om.group(1)}.{rm.group(1) if rm else 'none'}"] += 1
             if "sim_event audit_pass " in line or "sim_event audit outcome=pass" in line:
                 c["audits_pass"] += 1
             if "sim_event audit_mismatch " in line or "sim_event audit outcome=mismatch" in line:
@@ -222,6 +227,8 @@ def main() -> int:
                 c["onboard_pass"] += 1
             elif "sim_event onboard_fail" in line:
                 c["onboard_fail"] += 1
+                rm = re.search(r"reason=(\w+)", line)
+                c[f"onboard_fail.{rm.group(1) if rm else 'unknown'}"] += 1
             if "sim_event relay_open" in line:
                 c["relay_open"] += 1
             if "sim_event relay_reject" in line:
@@ -405,6 +412,13 @@ def main() -> int:
     print(f"onboard_fail:       {totals['onboard_fail']}")
     print(f"sybil_reset:        {totals['sybil_reset']}")
     print(f"sybil_refuse_audit: {totals['sybil_refuse_audit']}")
+    print()
+    print("--- audit outcomes (outcome.responder_reason) ---")
+    for key in sorted(k for k in totals if k.startswith("audit_outcome.")):
+        print(f"{key[len('audit_outcome.'):]:<32}{totals[key]}")
+    print("--- onboarding failures by reason ---")
+    for key in sorted(k for k in totals if k.startswith("onboard_fail.")):
+        print(f"{key[len('onboard_fail.'):]:<32}{totals[key]}")
     print()
     print("--- by role ---")
     for role in sorted(role_agg.keys()):

@@ -271,7 +271,13 @@ async fn public_status(State(state): State<AppState>) -> Result<Json<serde_json:
     let status = state.node.status().map_err(ApiError::from)?;
     let mut v = serde_json::to_value(status).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
     if let Some(obj) = v.as_object_mut() {
-        for k in ["ledger", "used_bytes", "quota_bytes", "max_debt_bytes"] {
+        for k in [
+            "ledger",
+            "used_bytes",
+            "quota_bytes",
+            "max_debt_bytes",
+            "counters",
+        ] {
             obj.remove(k);
         }
     }

@@ -34,7 +34,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use tracing::{info, warn};
 
 use crate::{
-    audit::{self, AUDIT_ALPN, AuditProtocol},
+    audit::{self, AUDIT_ALPN, AuditOutcome, AuditProtocol, Counters},
     comments::{COMMENTS_ALPN, CommentStore, CommentsProtocol},
     compute::{self, COMPUTE_ALPN, ComputeMsg, ComputeProtocol, ComputeReply},
     lease::{self, HolderDirectory, LEASE_ALPN, LeaseProtocol},
@@ -100,6 +100,9 @@ impl GraftRelayMode {
 
 /// How many distinct peer holders we want for HLS artifacts (excluding origin pin).
 pub const REPLICATION_FACTOR: usize = 2;
+/// Peers a fresh content announce is pushed to directly.
+const ANNOUNCE_FANOUT: usize = 64;
+const ANNOUNCE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime configuration for a graft node.
 #[derive(Debug, Clone)]
@@ -181,6 +184,9 @@ pub struct NodeStatus {
     pub vanguard_tickets: Vec<String>,
     #[serde(default)]
     pub region: String,
+    /// Named event counters (audit outcomes, onboarding results, responder reasons).
+    #[serde(default)]
+    pub counters: std::collections::BTreeMap<String, u64>,
 }
 
 /// Playable library entry for the gateway catalog.
@@ -324,8 +330,11 @@ pub struct FetchResult {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditResult {
     pub passed: bool,
-    /// `"pass" | "mismatch" | "timeout"`.
+    /// `AuditOutcome::as_str()`: `pass | mismatch | missing_blob | unreadable | refused |
+    /// offline | indeterminate`.
     pub outcome: String,
+    /// The responder's stated reason, when it answered at all.
+    pub reason: Option<String>,
     pub peer_id: String,
     pub hash: String,
     pub offset: u64,
@@ -376,6 +385,7 @@ pub struct Node {
     quic_port: u16,
     max_debt_bytes: u64,
     adversary: crate::adversary::Adversary,
+    counters: Arc<Counters>,
     work_first: bool,
     onboard_inflight: Arc<Mutex<HashSet<EndpointId>>>,
     onboard_tx: tokio::sync::mpsc::UnboundedSender<EndpointId>,
@@ -487,7 +497,8 @@ impl Node {
             onboard_inflight.clone(),
         );
         let blobs = BlobsProtocol::new(storage.store(), Some(events));
-        let audit = AuditProtocol::new(storage.clone(), config.adversary);
+        let counters = Arc::new(Counters::default());
+        let audit = AuditProtocol::new(storage.clone(), config.adversary, counters.clone());
         let compute = ComputeProtocol::new(
             storage.clone(),
             ledger.clone(),
@@ -573,6 +584,7 @@ impl Node {
             quic_port: config.port,
             max_debt_bytes: config.max_debt_bytes,
             adversary: config.adversary,
+            counters,
             work_first: config.work_first,
             onboard_inflight,
             onboard_tx: onboard_tx.clone(),
@@ -603,6 +615,7 @@ impl Node {
             let ledger = node.ledger.clone();
             let peer_addrs = node.peer_addrs.clone();
             let inflight = node.onboard_inflight.clone();
+            let counters = node.counters.clone();
             let ticket = node.ticket().to_string();
             tokio::spawn(async move {
                 while let Some(peer_id) = onboard_rx.recv().await {
@@ -612,6 +625,7 @@ impl Node {
                         &ledger,
                         &peer_addrs,
                         &inflight,
+                        &counters,
                         &ticket,
                         peer_id,
                     )
@@ -855,6 +869,7 @@ impl Node {
                 out
             },
             region: self.region.clone(),
+            counters: self.counters.snapshot(),
         })
     }
 
@@ -2258,40 +2273,28 @@ impl Node {
 
         info!("auditing peer {peer_id} hash={hash} offset={offset} length={length}");
 
-        let outcome = match self.endpoint().connect(peer, AUDIT_ALPN).await {
-            Err(err) => {
-                warn!("audit connect timeout vs {peer_id}: {err:#}");
-                "timeout"
-            }
-            Ok(conn) => match conn.open_bi().await {
-                Err(err) => {
-                    warn!("audit open_bi timeout vs {peer_id}: {err:#}");
-                    "timeout"
-                }
-                Ok((send, recv)) => {
-                    match audit::run_challenge(send, recv, hash, &expected, offset).await {
-                        Ok((true, _, _)) => "pass",
-                        Ok((false, _, _)) => {
-                            warn!("audit digest mismatch vs {peer_id}");
-                            "mismatch"
-                        }
-                        Err(err) => {
-                            warn!("audit framing/transport timeout vs {peer_id}: {err:#}");
-                            "timeout"
-                        }
-                    }
-                }
-            },
-        };
+        let (outcome, reason) =
+            audit::challenge_peer(self.endpoint(), peer, hash, &expected, offset).await;
+        let reason_str = reason.map(|r| r.as_str()).unwrap_or("none");
+        self.counters.inc(format!("audit.{}", outcome.as_str()));
+        sim_info!(
+            "sim_event audit_outcome peer={peer_id} hash={hash} outcome={} reason={reason_str}",
+            outcome.as_str()
+        );
 
         let snap = match outcome {
-            "pass" => {
+            AuditOutcome::Pass => {
                 sim_info!("sim_event audit_pass peer={peer_id} hash={hash}");
                 self.priority_audit.lock_safe().remove(&peer_id);
                 self.recent_timeout.lock_safe().remove(&peer_id);
                 self.ledger.record_audit_pass(&peer_id.to_string())?
             }
-            "mismatch" => {
+            // Policy is refined in the containment step; every non-pass answer from a
+            // reachable peer is still a failure here.
+            AuditOutcome::Mismatch
+            | AuditOutcome::MissingBlob
+            | AuditOutcome::Unreadable
+            | AuditOutcome::Refused => {
                 let s = self.ledger.record_audit_mismatch(&peer_id.to_string())?;
                 sim_info!(
                     "sim_event audit_mismatch peer={peer_id} hash={hash} throttled=true trust={}",
@@ -2305,7 +2308,7 @@ impl Node {
                 }
                 s
             }
-            _ => {
+            AuditOutcome::Offline | AuditOutcome::Indeterminate => {
                 let s = self.ledger.record_audit_timeout(&peer_id.to_string())?;
                 self.recent_timeout.lock_safe().insert(peer_id);
                 sim_info!(
@@ -2316,15 +2319,18 @@ impl Node {
             }
         };
 
-        let passed = outcome == "pass";
+        let passed = outcome.is_pass();
         info!(
-            "audit vs {peer_id}: outcome={outcome} trust={} throttled={}",
-            snap.trust_score, snap.throttled
+            "audit vs {peer_id}: outcome={} trust={} throttled={}",
+            outcome.as_str(),
+            snap.trust_score,
+            snap.throttled
         );
 
         Ok(AuditResult {
             passed,
-            outcome: outcome.to_string(),
+            outcome: outcome.as_str().to_string(),
+            reason: reason.map(|r| r.as_str().to_string()),
             peer_id: peer_id.to_string(),
             hash: hash.to_hex(),
             offset,
@@ -2559,20 +2565,54 @@ impl Node {
     }
 
     pub async fn fanout_announce(&self, ann: crate::whisper::ContentAnnounce) -> Result<()> {
-        let peers: Vec<_> = self
-            .peer_addrs
-            .lock_safe()
-            .values()
-            .take(8)
-            .cloned()
-            .collect();
+        use rand::seq::SliceRandom;
+        let mut peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        // Sample uniformly instead of taking whichever peers the map yields
+        // first, so a swarm larger than the cap does not systematically
+        // starve the same peers.
+        peers.shuffle(&mut rand::rng());
+        peers.truncate(ANNOUNCE_FANOUT);
+        let mut sends = tokio::task::JoinSet::new();
         for peer in peers {
-            let _ = crate::whisper::send_envelope(
-                self.endpoint(),
-                peer,
-                crate::whisper::WhisperEnvelope::ContentAnnounce(ann.clone()),
-            )
-            .await;
+            let endpoint = self.endpoint().clone();
+            let ann = ann.clone();
+            sends.spawn(async move {
+                let target = peer.id;
+                let sent = tokio::time::timeout(
+                    ANNOUNCE_SEND_TIMEOUT,
+                    crate::whisper::send_envelope(
+                        &endpoint,
+                        peer,
+                        crate::whisper::WhisperEnvelope::ContentAnnounce(ann),
+                    ),
+                )
+                .await;
+                (target, sent)
+            });
+        }
+        let (mut delivered, mut failed) = (0usize, 0usize);
+        while let Some(joined) = sends.join_next().await {
+            match joined {
+                Ok((_, Ok(Ok(())))) => delivered += 1,
+                Ok((target, Ok(Err(err)))) => {
+                    failed += 1;
+                    warn!("content announce to {target} failed: {err:#}");
+                }
+                Ok((target, Err(_))) => {
+                    failed += 1;
+                    warn!("content announce to {target} timed out");
+                }
+                Err(err) => {
+                    failed += 1;
+                    warn!("content announce task failed: {err}");
+                }
+            }
+        }
+        for _ in 0..delivered {
+            self.counters.inc("announce.delivered");
+        }
+        for _ in 0..failed {
+            self.counters.inc("announce.failed");
         }
         Ok(())
     }
@@ -2878,6 +2918,7 @@ async fn run_onboard_peer(
     ledger: &ReciprocityLedger,
     peer_addrs: &Mutex<HashMap<EndpointId, EndpointAddr>>,
     inflight: &Mutex<HashSet<EndpointId>>,
+    counters: &Counters,
     provider_ticket: &str,
     peer_id: EndpointId,
 ) -> Result<()> {
@@ -2902,6 +2943,7 @@ async fn run_onboard_peer(
 
     let pins = storage.list_pins()?;
     if pins.is_empty() {
+        counters.inc("onboard.fail.no_pins");
         sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
         finish();
         return Ok(());
@@ -2912,6 +2954,7 @@ async fn run_onboard_peer(
         .min_by_key(|p| p.size)
         .or_else(|| pins.iter().filter(|p| p.size > 0).min_by_key(|p| p.size));
     let Some(pin) = pin else {
+        counters.inc("onboard.fail.no_pins");
         sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
         finish();
         return Ok(());
@@ -2935,15 +2978,17 @@ async fn run_onboard_peer(
         Ok(ComputeReply {
             ok: false, error, ..
         }) => {
+            counters.inc("onboard.fail.pull_rejected");
             sim_warn!(
-                "sim_event onboard_fail peer={peer_str} reason=pull err={}",
+                "sim_event onboard_fail peer={peer_str} reason=pull_rejected err={}",
                 error.unwrap_or_else(|| "unknown".into())
             );
             finish();
             return Ok(());
         }
         Err(err) => {
-            sim_warn!("sim_event onboard_fail peer={peer_str} reason=pull err={err:#}");
+            counters.inc("onboard.fail.pull_transport");
+            sim_warn!("sim_event onboard_fail peer={peer_str} reason=pull_transport err={err:#}");
             finish();
             return Ok(());
         }
@@ -2959,34 +3004,19 @@ async fn run_onboard_peer(
         .await
         .context("onboard audit read local slice")?;
 
-    let outcome = match endpoint.connect(addr, AUDIT_ALPN).await {
-        Err(err) => {
-            warn!("onboard audit connect fail peer={peer_str}: {err:#}");
-            "timeout"
-        }
-        Ok(conn) => match conn.open_bi().await {
-            Err(err) => {
-                warn!("onboard audit open_bi fail peer={peer_str}: {err:#}");
-                "timeout"
-            }
-            Ok((send, recv)) => {
-                match audit::run_challenge(send, recv, hash, &expected, offset).await {
-                    Ok((true, _, _)) => "pass",
-                    Ok((false, _, _)) => "mismatch",
-                    Err(err) => {
-                        warn!("onboard audit framing fail peer={peer_str}: {err:#}");
-                        "timeout"
-                    }
-                }
-            }
-        },
-    };
-
-    if outcome == "pass" {
+    let (outcome, reason) = audit::challenge_peer(endpoint, addr, hash, &expected, offset).await;
+    counters.inc(format!("onboard.audit.{}", outcome.as_str()));
+    if outcome.is_pass() {
         ledger.mark_onboarded(&peer_str)?;
+        counters.inc("onboard.pass");
         sim_info!("sim_event onboard_pass peer={peer_str} hash={hash}");
     } else {
-        sim_warn!("sim_event onboard_fail peer={peer_str} reason=audit outcome={outcome}");
+        counters.inc(format!("onboard.fail.audit_{}", outcome.as_str()));
+        sim_warn!(
+            "sim_event onboard_fail peer={peer_str} reason=audit_{} responder={}",
+            outcome.as_str(),
+            reason.map(|r| r.as_str()).unwrap_or("none")
+        );
     }
     finish();
     Ok(())

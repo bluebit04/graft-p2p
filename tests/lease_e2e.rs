@@ -53,6 +53,7 @@ fn pause(vg: &SharedVanguard, video: &str, seq: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn playback_needs_a_quorum_of_live_holders() {
+    common::init_tracing();
     let root = std::env::temp_dir().join(format!("graft-lease-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

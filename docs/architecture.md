@@ -65,7 +65,7 @@ node inside the app.
 | `src/p2p.rs` | iroh `Endpoint` and `iroh-blobs` setup, peer management, connection gating, audit and publish orchestration. |
 | `src/storage.rs` | Quota-enforced blob store on `iroh-blobs` `FsStore`; pins assigned hashes. |
 | `src/reciprocity.rs` | Barter ledger in SQLite: bytes and compute served/received per peer, audit counters, trust score, throttling, onboarding. |
-| `src/audit.rs` | Proof-of-storage challenges (`/graft/audit/1`): random byte-range BLAKE3 checks against a peer's pinned blobs. |
+| `src/audit.rs` | Proof-of-storage challenges (`/graft/audit/2`): random byte-range BLAKE3 checks against a peer's pinned blobs. Responders say why they could not answer (`not_found`, `short_read`, `read_error`, `refused`, `bad_request`); challengers classify each attempt as `pass`, `mismatch`, `missing_blob`, `unreadable`, `refused`, `offline` or `indeterminate` and count it in `NodeStatus.counters` (`audit.*`, `onboard.*`, `audit_responder.*`). |
 | `src/pow.rs` | Two-stage proof-of-work identity (`/graft/id/1`): static `c1` on the node id, dynamic `c2` on node id plus nonce. |
 | `src/compute.rs` | Distributed ffmpeg HLS transcode jobs (`/graft/compute/1`); hardware encoder selection. |
 | `src/manifest.rs` | Encrypted HLS manifests and creator-signed key capsules (commitments and holder set, never key material). |
