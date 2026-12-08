@@ -53,6 +53,62 @@ impl IdHello {
     }
 }
 
+/// Which hash is used for the *dynamic* (nonce) PoW stage.
+///
+/// Static PoW stays BLAKE3 (cheap key grind at first boot). Dynamic PoW is what
+/// an attacker precomputes offline for Sybil identities; Argon2id raises that cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowHasher {
+    #[default]
+    Blake3,
+    Argon2id,
+}
+
+impl PowHasher {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "blake3" | "b3" => Some(Self::Blake3),
+            "argon2id" | "argon2" => Some(Self::Argon2id),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blake3 => "blake3",
+            Self::Argon2id => "argon2id",
+        }
+    }
+}
+
+/// Argon2id parameters for dynamic PoW. Memory is intentionally modest so a
+/// honest node can grind a nonce in seconds; an attacker still pays RAM ×
+/// identities. Override with `GRAFT_ARGON2_M_KIB` (KiB) if needed.
+pub fn argon2_params() -> argon2::Params {
+    let m_kib: u32 = std::env::var("GRAFT_ARGON2_M_KIB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64 * 1024); // 64 MiB
+    let t_cost: u32 = std::env::var("GRAFT_ARGON2_T")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    argon2::Params::new(m_kib, t_cost, 1, Some(32)).expect("argon2 params")
+}
+
+fn argon2_dynamic_digest(id: &EndpointId, nonce: &[u8; 32]) -> [u8; 32] {
+    use argon2::{Algorithm, Argon2, Version};
+    let salt = b"graft-pow-v1";
+    let mut password = Vec::with_capacity(64);
+    password.extend_from_slice(&endpoint_id_bytes(id));
+    password.extend_from_slice(nonce);
+    let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params());
+    let mut out = [0u8; 32];
+    a.hash_password_into(&password, salt, &mut out)
+        .expect("argon2 hash");
+    out
+}
+
 /// Count leading zero bits in a 32-byte digest.
 pub fn leading_zero_bits(digest: &[u8; 32]) -> u32 {
     let mut bits = 0u32;
@@ -75,27 +131,41 @@ pub fn static_digest(id: &EndpointId) -> [u8; 32] {
     *blake3::hash(&endpoint_id_bytes(id)).as_bytes()
 }
 
-pub fn dynamic_digest(id: &EndpointId, nonce: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&endpoint_id_bytes(id));
-    hasher.update(nonce);
-    *hasher.finalize().as_bytes()
+pub fn dynamic_digest(id: &EndpointId, nonce: &[u8; 32], kind: PowHasher) -> [u8; 32] {
+    match kind {
+        PowHasher::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&endpoint_id_bytes(id));
+            hasher.update(nonce);
+            *hasher.finalize().as_bytes()
+        }
+        PowHasher::Argon2id => argon2_dynamic_digest(id, nonce),
+    }
 }
 
 pub fn verify_static(id: &EndpointId, c1: u32) -> bool {
     leading_zero_bits(&static_digest(id)) >= c1
 }
 
-pub fn verify_dynamic(id: &EndpointId, nonce: &[u8; 32], c2: u32) -> bool {
-    leading_zero_bits(&dynamic_digest(id, nonce)) >= c2
+pub fn verify_dynamic(id: &EndpointId, nonce: &[u8; 32], c2: u32, kind: PowHasher) -> bool {
+    leading_zero_bits(&dynamic_digest(id, nonce, kind)) >= c2
 }
 
-pub fn verify_peer_pow(id: &EndpointId, nonce: &[u8; 32], c1: u32, c2: u32) -> Result<()> {
+pub fn verify_peer_pow(
+    id: &EndpointId,
+    nonce: &[u8; 32],
+    c1: u32,
+    c2: u32,
+    kind: PowHasher,
+) -> Result<()> {
     if !verify_static(id, c1) {
         bail!("peer {id} failed static PoW c1={c1}");
     }
-    if !verify_dynamic(id, nonce, c2) {
-        bail!("peer {id} failed dynamic PoW c2={c2}");
+    if !verify_dynamic(id, nonce, c2, kind) {
+        bail!(
+            "peer {id} failed dynamic PoW c2={c2} hasher={}",
+            kind.as_str()
+        );
     }
     Ok(())
 }
@@ -118,17 +188,23 @@ pub fn grind_secret_key(c1: u32) -> SecretKey {
 }
 
 /// Grind a nonce until BLAKE3(EndpointId || nonce) has `c2` leading zero bits.
-pub fn grind_nonce(id: &EndpointId, c2: u32) -> [u8; 32] {
+pub fn grind_nonce(id: &EndpointId, c2: u32, kind: PowHasher) -> [u8; 32] {
     let mut attempts = 0u64;
     loop {
         let nonce: [u8; 32] = rand::random();
         attempts += 1;
-        if verify_dynamic(id, &nonce, c2) {
-            info!("pow dynamic grind ok c2={c2} attempts={attempts}");
+        if verify_dynamic(id, &nonce, c2, kind) {
+            info!(
+                "pow dynamic grind ok c2={c2} hasher={} attempts={attempts}",
+                kind.as_str()
+            );
             return nonce;
         }
-        if attempts.is_multiple_of(10_000) {
-            info!("pow dynamic grinding c2={c2} attempts={attempts}");
+        if attempts.is_multiple_of(1_000) {
+            info!(
+                "pow dynamic grinding c2={c2} hasher={} attempts={attempts}",
+                kind.as_str()
+            );
         }
     }
 }
@@ -162,7 +238,12 @@ pub fn load_or_create_secret_key(path: &Path, c1: u32) -> Result<SecretKey> {
 }
 
 /// Load or create `pow.nonce` satisfying dynamic PoW `c2`.
-pub fn load_or_create_nonce(path: &Path, id: &EndpointId, c2: u32) -> Result<[u8; 32]> {
+pub fn load_or_create_nonce(
+    path: &Path,
+    id: &EndpointId,
+    c2: u32,
+    kind: PowHasher,
+) -> Result<[u8; 32]> {
     if path.exists() {
         let bytes =
             std::fs::read(path).with_context(|| format!("read pow nonce {}", path.display()))?;
@@ -170,15 +251,16 @@ pub fn load_or_create_nonce(path: &Path, id: &EndpointId, c2: u32) -> Result<[u8
             .as_slice()
             .try_into()
             .map_err(|_| anyhow::anyhow!("pow.nonce at {} must be 32 bytes", path.display()))?;
-        if !verify_dynamic(id, &arr, c2) {
+        if !verify_dynamic(id, &arr, c2, kind) {
             bail!(
-                "existing pow.nonce at {} fails dynamic PoW c2={c2}",
-                path.display()
+                "existing pow.nonce at {} fails dynamic PoW c2={c2} hasher={}",
+                path.display(),
+                kind.as_str()
             );
         }
         return Ok(arr);
     }
-    let nonce = grind_nonce(id, c2);
+    let nonce = grind_nonce(id, c2, kind);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -192,6 +274,7 @@ pub struct IdentityProtocol {
     pub nonce: [u8; 32],
     pub c1: u32,
     pub c2: u32,
+    pub hasher: PowHasher,
     pub local_cgnat: bool,
     pub local_region: String,
     pub local_quic_addr: String,
@@ -207,6 +290,7 @@ impl IdentityProtocol {
         nonce: [u8; 32],
         c1: u32,
         c2: u32,
+        hasher: PowHasher,
         local_cgnat: bool,
         local_region: String,
         local_quic_addr: String,
@@ -220,6 +304,7 @@ impl IdentityProtocol {
             nonce,
             c1,
             c2,
+            hasher,
             local_cgnat,
             local_region,
             local_quic_addr,
@@ -243,6 +328,7 @@ impl ProtocolHandler for IdentityProtocol {
             &self.nonce,
             self.c1,
             self.c2,
+            self.hasher,
             self.local_cgnat,
             &self.local_region,
             &self.local_quic_addr,
@@ -292,6 +378,7 @@ async fn handle_inbound(
     our_nonce: &[u8; 32],
     c1: u32,
     c2: u32,
+    hasher: PowHasher,
     local_cgnat: bool,
     local_region: &str,
     local_quic_addr: &str,
@@ -302,7 +389,7 @@ async fn handle_inbound(
     memory_lookup: &MemoryLookup,
 ) -> Result<()> {
     let hello: IdHello = read_msg(recv).await.context("decode peer IdHello")?;
-    verify_peer_pow(&peer, &hello.nonce, c1, c2)?;
+    verify_peer_pow(&peer, &hello.nonce, c1, c2, hasher)?;
     peer_nats.lock_safe().insert(peer, hello.is_cgnat());
     if !hello.region.is_empty() {
         peer_regions.lock_safe().insert(peer, hello.region.clone());
@@ -332,6 +419,7 @@ pub async fn handshake_outbound(
     our_nonce: &[u8; 32],
     c1: u32,
     c2: u32,
+    hasher: PowHasher,
     local_cgnat: bool,
     local_region: &str,
     local_quic_addr: &str,
@@ -349,7 +437,7 @@ pub async fn handshake_outbound(
     .await?;
     send.finish()?;
     let hello: IdHello = read_msg(&mut recv).await.context("decode peer IdHello")?;
-    verify_peer_pow(&peer_id, &hello.nonce, c1, c2)?;
+    verify_peer_pow(&peer_id, &hello.nonce, c1, c2, hasher)?;
     info!(
         "id handshake ok peer={peer_id} peer_cgnat={} region={}",
         hello.is_cgnat(),
@@ -392,15 +480,29 @@ pub async fn read_msg_max<T: for<'de> Deserialize<'de>>(
 pub struct PowConfig {
     pub c1: u32,
     pub c2: u32,
+    pub hasher: PowHasher,
     pub nonce: [u8; 32],
 }
 
 impl PowConfig {
-    pub fn load(data_dir: &Path, c1: u32, c2: u32) -> Result<(SecretKey, Arc<Self>)> {
+    pub fn load(
+        data_dir: &Path,
+        c1: u32,
+        c2: u32,
+        hasher: PowHasher,
+    ) -> Result<(SecretKey, Arc<Self>)> {
         let key = load_or_create_secret_key(&data_dir.join("secret.key"), c1)?;
         let id = key.public();
-        let nonce = load_or_create_nonce(&data_dir.join("pow.nonce"), &id, c2)?;
-        Ok((key, Arc::new(Self { c1, c2, nonce })))
+        let nonce = load_or_create_nonce(&data_dir.join("pow.nonce"), &id, c2, hasher)?;
+        Ok((
+            key,
+            Arc::new(Self {
+                c1,
+                c2,
+                hasher,
+                nonce,
+            }),
+        ))
     }
 }
 
@@ -450,41 +552,44 @@ mod tests {
             }
         };
         assert!(!verify_static(&id, 12));
-        assert!(verify_peer_pow(&id, &[0u8; 32], 12, 0).is_err());
+        assert!(verify_peer_pow(&id, &[0u8; 32], 12, 0, PowHasher::Blake3).is_err());
     }
 
     #[test]
     fn ground_nonce_passes_dynamic_pow() {
         let id = SecretKey::generate().public();
-        let nonce = grind_nonce(&id, 8);
-        assert!(verify_dynamic(&id, &nonce, 8));
-        assert_eq!(dynamic_digest(&id, &nonce), dynamic_digest(&id, &nonce));
+        let nonce = grind_nonce(&id, 8, PowHasher::Blake3);
+        assert!(verify_dynamic(&id, &nonce, 8, PowHasher::Blake3));
+        assert_eq!(
+            dynamic_digest(&id, &nonce, PowHasher::Blake3),
+            dynamic_digest(&id, &nonce, PowHasher::Blake3)
+        );
     }
 
     #[test]
     fn nonce_is_bound_to_the_identity_and_value() {
         let id = SecretKey::generate().public();
-        let nonce = grind_nonce(&id, 12);
-        assert!(verify_dynamic(&id, &nonce, 12));
+        let nonce = grind_nonce(&id, 12, PowHasher::Blake3);
+        assert!(verify_dynamic(&id, &nonce, 12, PowHasher::Blake3));
 
         // A different identity must not inherit the proof (retry until the
         // other identity provably misses the target).
         let other = loop {
             let o = SecretKey::generate().public();
-            if !verify_dynamic(&o, &nonce, 12) {
+            if !verify_dynamic(&o, &nonce, 12, PowHasher::Blake3) {
                 break o;
             }
         };
-        assert!(!verify_dynamic(&other, &nonce, 12));
+        assert!(!verify_dynamic(&other, &nonce, 12, PowHasher::Blake3));
 
         // A different nonce for the same identity must not inherit it either.
         let bad_nonce = loop {
             let n: [u8; 32] = rand::random();
-            if !verify_dynamic(&id, &n, 12) {
+            if !verify_dynamic(&id, &n, 12, PowHasher::Blake3) {
                 break n;
             }
         };
-        assert!(!verify_dynamic(&id, &bad_nonce, 12));
+        assert!(!verify_dynamic(&id, &bad_nonce, 12, PowHasher::Blake3));
     }
 
     #[test]
@@ -492,20 +597,20 @@ mod tests {
         let (c1, c2) = (6, 6);
         let key = grind_secret_key(c1);
         let id = key.public();
-        let nonce = grind_nonce(&id, c2);
-        assert!(verify_peer_pow(&id, &nonce, c1, c2).is_ok());
+        let nonce = grind_nonce(&id, c2, PowHasher::Blake3);
+        assert!(verify_peer_pow(&id, &nonce, c1, c2, PowHasher::Blake3).is_ok());
 
         let bad_nonce = loop {
             let n: [u8; 32] = rand::random();
-            if !verify_dynamic(&id, &n, c2) {
+            if !verify_dynamic(&id, &n, c2, PowHasher::Blake3) {
                 break n;
             }
         };
-        let err = verify_peer_pow(&id, &bad_nonce, c1, c2).unwrap_err();
+        let err = verify_peer_pow(&id, &bad_nonce, c1, c2, PowHasher::Blake3).unwrap_err();
         assert!(err.to_string().contains("dynamic"), "{err}");
 
         let hard_c1 = leading_zero_bits(&static_digest(&id)) + 1;
-        let err = verify_peer_pow(&id, &nonce, hard_c1, c2).unwrap_err();
+        let err = verify_peer_pow(&id, &nonce, hard_c1, c2, PowHasher::Blake3).unwrap_err();
         assert!(err.to_string().contains("static"), "{err}");
     }
 
@@ -526,5 +631,22 @@ mod tests {
         let harder = leading_zero_bits(&static_digest(&id)) + 1;
         assert!(load_or_create_secret_key(&path, harder).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn argon2id_nonce_is_memory_hard_and_verifiable() {
+        // Keep the memory cost tiny in unit tests so CI stays fast.
+        // SAFETY: process-wide env for this test binary only.
+        unsafe {
+            std::env::set_var("GRAFT_ARGON2_M_KIB", "1024");
+            std::env::set_var("GRAFT_ARGON2_T", "1");
+        }
+        let id = SecretKey::generate().public();
+        let nonce = grind_nonce(&id, 4, PowHasher::Argon2id);
+        assert!(verify_dynamic(&id, &nonce, 4, PowHasher::Argon2id));
+        assert_ne!(
+            dynamic_digest(&id, &nonce, PowHasher::Blake3),
+            dynamic_digest(&id, &nonce, PowHasher::Argon2id)
+        );
     }
 }

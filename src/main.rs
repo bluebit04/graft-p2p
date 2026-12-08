@@ -114,6 +114,10 @@ struct Cli {
     #[arg(long, default_value_t = 8, global = true)]
     pow_c2: u32,
 
+    /// Dynamic PoW hasher: `blake3` (fast, for sims) or `argon2id` (memory-hard, production).
+    #[arg(long, default_value = "blake3", global = true)]
+    pow_hasher: String,
+
     /// Target known-peer degree; PEX grows the mesh until this count (0 = disable PEX loop).
     #[arg(long, default_value_t = 16)]
     target_peers: usize,
@@ -215,6 +219,7 @@ fn build_config(cli: &Cli) -> NodeConfig {
         work_first: cli.work_first && !cli.relay_server_only,
         pow_c1: cli.pow_c1,
         pow_c2: cli.pow_c2,
+        pow_hasher: cli.pow_hasher.clone(),
         nat,
         relay_mode,
         relay_http: cli.relay_http.clone(),

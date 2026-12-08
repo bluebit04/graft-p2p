@@ -18,6 +18,7 @@ use crate::manifest::{KeyCapsule, verify_capsule};
 use crate::moderation::{FlagReceipt, SharedFlags, verify_flag};
 use crate::pow::{read_msg, read_msg_max, write_msg};
 use crate::reciprocity::ReciprocityLedger;
+use crate::reputation::{FlowReport, ReputationView};
 use crate::vanguard::{ModerationKind, SharedVanguard};
 
 pub const WHISPER_ALPN: &[u8] = b"/graft/whisper/1";
@@ -91,6 +92,8 @@ pub enum WhisperEnvelope {
     Flag(FlagReceipt),
     ShareEscrow(ShareEscrowMsg),
     ContentAnnounce(ContentAnnounce),
+    /// Bounded BarterCast edge gossip.
+    FlowReports(Vec<FlowReport>),
 }
 
 fn sign_payload(suspect: &[u8; 32], hash: &[u8; 32], ts_ms: u64) -> [u8; 32] {
@@ -244,6 +247,7 @@ pub fn verify_share_escrow(msg: &ShareEscrowMsg, self_id: &[u8; 32]) -> Result<(
 }
 
 pub type SharedAnnounces = Arc<Mutex<std::collections::HashMap<String, ContentAnnounce>>>;
+pub type SharedReputation = Arc<Mutex<ReputationView>>;
 
 #[derive(Debug, Clone)]
 pub struct WhisperProtocol {
@@ -253,6 +257,7 @@ pub struct WhisperProtocol {
     flags: SharedFlags,
     max_debt_bytes: u64,
     announces: SharedAnnounces,
+    reputation: SharedReputation,
     self_id: [u8; 32],
 }
 
@@ -264,6 +269,7 @@ impl WhisperProtocol {
         flags: SharedFlags,
         max_debt_bytes: u64,
         announces: SharedAnnounces,
+        reputation: SharedReputation,
         self_id: [u8; 32],
     ) -> Self {
         Self {
@@ -273,6 +279,7 @@ impl WhisperProtocol {
             flags,
             max_debt_bytes,
             announces,
+            reputation,
             self_id,
         }
     }
@@ -399,6 +406,14 @@ async fn handle_whisper(
                 0,
             );
             vg.store_share(msg.video_id, msg.share, msg.capsule);
+        }
+        WhisperEnvelope::FlowReports(reports) => {
+            // Soft ingest: reports are unsigned observations from a peer we already
+            // trust enough to accept whispers from. Sybil islands without a path to
+            // us still score zero under max-flow.
+            let n = reports.len();
+            proto.reputation.lock_safe().ingest_reports(&reports);
+            tracing::info!("sim_event flow_reports_ingest from={sender} n={n}");
         }
         WhisperEnvelope::ContentAnnounce(ann) => {
             sim_info!(
