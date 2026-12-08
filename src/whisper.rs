@@ -11,7 +11,7 @@ use iroh::{
 };
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::escrow::{self, EscrowShare};
 use crate::manifest::{KeyCapsule, verify_capsule};
@@ -324,7 +324,7 @@ async fn handle_whisper(
             let suspect = EndpointId::from_bytes(&receipt.suspect)
                 .map_err(|e| anyhow::anyhow!("bad suspect: {e}"))?;
             proto.priority_audit.lock_safe().insert(suspect);
-            info!(
+            sim_info!(
                 "sim_event whisper_acted sender={sender} suspect={suspect} hash={}",
                 Hash::from_bytes(receipt.hash)
             );
@@ -401,9 +401,11 @@ async fn handle_whisper(
             vg.store_share(msg.video_id, msg.share, msg.capsule);
         }
         WhisperEnvelope::ContentAnnounce(ann) => {
-            info!(
+            sim_info!(
                 "sim_event content_announce id={} kind={} title={}",
-                ann.content_id, ann.kind, ann.title
+                ann.content_id,
+                ann.kind,
+                ann.title
             );
             proto
                 .announces

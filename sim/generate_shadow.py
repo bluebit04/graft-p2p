@@ -719,7 +719,7 @@ def main() -> int:
     ap.add_argument(
         "--bin",
         type=Path,
-        default=repo / "target" / "release" / "graft",
+        default=repo / "target" / "sim" / "release" / "graft",
     )
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()

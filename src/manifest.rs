@@ -196,13 +196,6 @@ pub fn video_id_for_escrow(creator_pubkey: &[u8; 32], commitments: &[[u8; 32]]) 
     hex::encode(&h.finalize().as_bytes()[..16])
 }
 
-/// Hex helpers without pulling a hex crate if unavailable — use blake3 Display-like.
-mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-}
-
 pub fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -212,13 +205,8 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn parse_hash_hex(s: &str) -> Result<[u8; 32]> {
-    if s.len() != 64 {
-        bail!("hash hex length {}", s.len());
-    }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).context("hash hex")?;
-    }
+    hex::decode_to_slice(s, &mut out).context("hash hex")?;
     Ok(out)
 }
 

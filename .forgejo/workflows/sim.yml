@@ -28,8 +28,8 @@ jobs:
           cd /opt/shadow-src
           ./setup build --jobs "$(nproc)"
           ./setup install
-      - name: Build graft (release)
-        run: cargo build --locked --release
+      - name: Build graft (release, sim feature)
+        run: cargo build --locked --release --features sim --target-dir target/sim
       - name: Generate 50-node topology
         run: python3 sim/generate_shadow.py --nodes 50 --duration 120s --out runs/shadow50.yaml
       - name: Run Shadow

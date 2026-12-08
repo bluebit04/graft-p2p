@@ -35,16 +35,13 @@ pub struct AuditResponse {
 #[derive(Debug, Clone)]
 pub struct AuditProtocol {
     storage: Arc<BlobStorage>,
-    /// Sybil-leech: refuse to answer PoS challenges.
-    sybil_leech: bool,
+    /// Simulation-only: a sybil-leech refuses to answer PoS challenges.
+    adversary: crate::adversary::Adversary,
 }
 
 impl AuditProtocol {
-    pub fn new(storage: Arc<BlobStorage>, sybil_leech: bool) -> Self {
-        Self {
-            storage,
-            sybil_leech,
-        }
+    pub fn new(storage: Arc<BlobStorage>, adversary: crate::adversary::Adversary) -> Self {
+        Self { storage, adversary }
     }
 }
 
@@ -52,8 +49,8 @@ impl ProtocolHandler for AuditProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer = connection.remote_id();
         let (mut send, mut recv) = connection.accept_bi().await?;
-        if self.sybil_leech {
-            warn!("sim_event sybil_refuse_audit peer={peer}");
+        if self.adversary.sybil_leech() {
+            sim_warn!("sim_event sybil_refuse_audit peer={peer}");
             let resp = AuditResponse {
                 ok: false,
                 digest: [0u8; 32],

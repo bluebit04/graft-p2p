@@ -154,7 +154,7 @@ async fn handle_job(
 ) -> Result<ComputeReply> {
     let msg: ComputeMsg = read_msg(recv).await.context("decode compute msg")?;
     if proto.leech {
-        info!("sim_event leech_refuse_compute peer={peer_id}");
+        sim_info!("sim_event leech_refuse_compute peer={peer_id}");
         return Ok(ComputeReply {
             ok: false,
             manifest_hash: None,
@@ -192,7 +192,7 @@ async fn handle_job(
             proto
                 .ledger
                 .record_compute_served(&peer_id, enc.total_bytes)?;
-            info!(
+            sim_info!(
                 "sim_event transcode_job ok segments={} bytes={} peer={peer_id} manifest={}",
                 enc.segments.len(),
                 enc.total_bytes,
@@ -223,7 +223,7 @@ async fn handle_job(
                     duration: 0.0,
                 });
             }
-            info!(
+            sim_info!(
                 "sim_event pull_job ok hashes={} peer={peer_id}",
                 pulled.len()
             );
@@ -1002,14 +1002,7 @@ async fn seal_hls_job_dir(
 
     let creator_pubkey = encrypt
         .as_ref()
-        .map(|o| {
-            o.creator
-                .public()
-                .as_bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        })
+        .map(|o| hex::encode(o.creator.public().as_bytes()))
         .unwrap_or_default();
 
     let (shares, capsule_hash, capsule_hex, capsule_out) =

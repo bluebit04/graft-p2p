@@ -116,12 +116,8 @@ pub struct NodeConfig {
     pub quota_mb: u64,
     pub max_debt_bytes: u64,
     pub peers: Vec<String>,
-    /// Always refuse blob GET and compute jobs (adversarial consumer).
-    pub leech: bool,
-    /// Periodically zero pinned `.data` files so audits see digest mismatches.
-    pub corruptor: bool,
-    /// Sybil-leech: leech + refuse audits; cycles identity after enough rejects.
-    pub sybil_leech: bool,
+    /// Simulation-only adversarial roles (zero-sized unless built with `sim`).
+    pub adversary: crate::adversary::Adversary,
     /// Require push+audit onboarding before serving brand-new peers.
     pub work_first: bool,
     /// Static PoW leading-zero bits (BLAKE3(NodeId)).
@@ -138,8 +134,6 @@ pub struct NodeConfig {
     pub vanguard: bool,
     pub vanguard_threshold: usize,
     pub flag_threshold: f64,
-    pub bad_uploader: bool,
-    pub brigader: bool,
     /// Geographic region label (na-east, …).
     pub region: String,
     pub http_listen: String,
@@ -381,9 +375,7 @@ pub struct Node {
     http_port: u16,
     quic_port: u16,
     max_debt_bytes: u64,
-    leech: bool,
-    corruptor: bool,
-    sybil_leech: bool,
+    adversary: crate::adversary::Adversary,
     work_first: bool,
     onboard_inflight: Arc<Mutex<HashSet<EndpointId>>>,
     onboard_tx: tokio::sync::mpsc::UnboundedSender<EndpointId>,
@@ -397,8 +389,6 @@ pub struct Node {
     flags: SharedFlags,
     comments: Arc<CommentStore>,
     is_vanguard: bool,
-    bad_uploader: bool,
-    brigader: bool,
     /// Known vanguard endpoint tickets for escrow / lease.
     vanguard_tickets: Arc<Mutex<Vec<EndpointAddr>>>,
     region: String,
@@ -444,7 +434,7 @@ impl Node {
         let flags = moderation::new_shared(config.flag_threshold);
         let comments = Arc::new(CommentStore::open(&config.data_dir)?);
         let vanguard_tickets: Arc<Mutex<Vec<EndpointAddr>>> = Arc::new(Mutex::new(Vec::new()));
-        let refuse_serve = config.leech || config.sybil_leech || config.relay_server_only;
+        let refuse_serve = config.adversary.leech() || config.relay_server_only;
         let seeding_paused = Arc::new(AtomicBool::new(false));
         let local_cgnat = config.nat.is_cgnat();
         let offer_relay = config.relay_server_only
@@ -497,7 +487,7 @@ impl Node {
             onboard_inflight.clone(),
         );
         let blobs = BlobsProtocol::new(storage.store(), Some(events));
-        let audit = AuditProtocol::new(storage.clone(), config.sybil_leech);
+        let audit = AuditProtocol::new(storage.clone(), config.adversary);
         let compute = ComputeProtocol::new(
             storage.clone(),
             ledger.clone(),
@@ -582,9 +572,7 @@ impl Node {
             http_port: config.http_port,
             quic_port: config.port,
             max_debt_bytes: config.max_debt_bytes,
-            leech: config.leech,
-            corruptor: config.corruptor,
-            sybil_leech: config.sybil_leech,
+            adversary: config.adversary,
             work_first: config.work_first,
             onboard_inflight,
             onboard_tx: onboard_tx.clone(),
@@ -597,8 +585,6 @@ impl Node {
             flags,
             comments,
             is_vanguard: config.vanguard,
-            bad_uploader: config.bad_uploader,
-            brigader: config.brigader,
             vanguard_tickets,
             region: config.region.clone(),
             peer_regions,
@@ -646,20 +632,18 @@ impl Node {
             }
         }
 
-        if node.corruptor {
+        #[cfg(feature = "sim")]
+        if node.adversary.corruptor() {
             spawn_corruptor(node.storage.clone(), node.data_dir.clone());
         }
 
         info!(
-            "node ticket={} quic={}:{} http={}:{} leech={} sybil={} corruptor={} work_first={}",
+            "node ticket={} quic={}:{} http={}:{} work_first={}",
             node.ticket(),
             node.advertise,
             node.quic_port,
             node.advertise,
             node.http_port,
-            node.leech,
-            node.sybil_leech,
-            node.corruptor,
             node.work_first
         );
 
@@ -667,15 +651,15 @@ impl Node {
     }
 
     pub fn is_leech(&self) -> bool {
-        self.leech || self.sybil_leech
+        self.adversary.leech()
     }
 
     pub fn is_sybil_leech(&self) -> bool {
-        self.sybil_leech
+        self.adversary.sybil_leech()
     }
 
     pub fn is_corruptor(&self) -> bool {
-        self.corruptor
+        self.adversary.corruptor()
     }
 
     pub fn work_first(&self) -> bool {
@@ -1207,14 +1191,7 @@ impl Node {
     }
 
     pub async fn item_detail(&self, id: &str, show_hidden: bool) -> Result<ItemDetail> {
-        let local_pk = self
-            .endpoint()
-            .secret_key()
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let local_pk = hex::encode(self.endpoint().secret_key().public().as_bytes());
 
         if let Some((mh, m)) = self.find_hls_manifest(id).await? {
             let (comments, _hides) = self.comments.list_for_video(&m.video_id)?;
@@ -1303,24 +1280,17 @@ impl Node {
                     .await;
         }
         let _ = comment_hash(&c);
-        Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+        Ok(hex::encode(hash))
     }
 
     pub async fn hide_comment(&self, video_id: &str, msg_hash_hex: &str) -> Result<()> {
         use crate::comments::{CommentMsg, sign_hide};
         let detail = self.item_detail(video_id, true).await?;
-        let local_pk = self
-            .endpoint()
-            .secret_key()
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let local_pk = hex::encode(self.endpoint().secret_key().public().as_bytes());
         if !detail.is_creator && detail.creator_pubkey != local_pk {
             bail!("only creator can hide comments");
         }
-        let bytes = parse_hex32(msg_hash_hex).context("bad msg_hash")?;
+        let bytes = crate::util::parse_hex32(msg_hash_hex).context("bad msg_hash")?;
         let t = sign_hide(self.endpoint().secret_key(), bytes);
         self.comments.hide(&t)?;
         let peers: Vec<_> = self
@@ -1340,7 +1310,7 @@ impl Node {
 
     pub async fn vote_comment(&self, msg_hash_hex: &str, action: &str) -> Result<()> {
         use crate::comments::{CommentMsg, sign_spam, sign_upvote};
-        let hash = parse_hex32(msg_hash_hex).context("bad msg_hash")?;
+        let hash = crate::util::parse_hex32(msg_hash_hex).context("bad msg_hash")?;
         let secret = self.endpoint().secret_key().clone();
         let weight = self
             .ledger
@@ -1652,7 +1622,7 @@ impl Node {
         let entry = map.entry(id).or_insert(sample_ms);
         *entry = 0.3 * sample_ms + 0.7 * *entry;
         if rand::random::<u32>().is_multiple_of(20) {
-            info!("sim_event peer_rtt peer={id} ms={:.1}", *entry);
+            sim_info!("sim_event peer_rtt peer={id} ms={:.1}", *entry);
         }
     }
 
@@ -1680,11 +1650,11 @@ impl Node {
     }
 
     pub fn is_bad_uploader(&self) -> bool {
-        self.bad_uploader
+        self.adversary.bad_uploader()
     }
 
     pub fn is_brigader(&self) -> bool {
-        self.brigader
+        self.adversary.brigader()
     }
 
     pub fn vanguard_state(&self) -> SharedVanguard {
@@ -1712,7 +1682,7 @@ impl Node {
     pub fn playback_allowed(&self, video_id: &str) -> bool {
         let st = self.vanguard.lock_safe().state(video_id);
         if !st.allows_playback() {
-            info!("sim_event pause_playback_blocked video={video_id}");
+            sim_info!("sim_event pause_playback_blocked video={video_id}");
             return false;
         }
         true
@@ -1736,11 +1706,7 @@ impl Node {
         if capsule.video_id != manifest.video_id {
             bail!("capsule belongs to a different video");
         }
-        let creator_hex: String = capsule
-            .creator_pubkey
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let creator_hex = hex::encode(capsule.creator_pubkey);
         if !manifest.creator_pubkey.is_empty() && manifest.creator_pubkey != creator_hex {
             bail!("manifest creator does not match capsule creator");
         }
@@ -1845,7 +1811,10 @@ impl Node {
                 continue;
             }
             let Some(addr) = self.holder_addr(holder_id) else {
-                warn!("no address for escrow holder {}", hex_prefix(holder_id));
+                warn!(
+                    "no address for escrow holder {}",
+                    crate::util::hex_prefix(holder_id)
+                );
                 continue;
             };
             let msg = whisper::make_share_escrow(
@@ -2108,8 +2077,8 @@ impl Node {
         if relay::needs_relay(self.nat.is_cgnat(), peer_cgnat) {
             // Remember without direct dial; data plane will use /graft/relay/1.
             self.remember_peer(addr);
-            info!("sim_event dial_block_cgnat peer={peer_id} (remembered, no direct dial)");
-            info!("sim_event peer_degree n={}", self.peer_count());
+            sim_info!("sim_event dial_block_cgnat peer={peer_id} (remembered, no direct dial)");
+            sim_info!("sim_event peer_degree n={}", self.peer_count());
             return Ok(());
         }
 
@@ -2142,14 +2111,14 @@ impl Node {
         info!(
             "connected to peer EndpointId={peer_id} (pow ok) peer_cgnat={peer_cgnat} region_scope={scope} rtt_ms={rtt:.1}"
         );
-        info!("sim_event peer_degree n={degree}");
+        sim_info!("sim_event peer_degree n={degree}");
         self.maybe_enqueue_onboard(peer_id);
         Ok(())
     }
 
     /// Queue work-first onboarding for a peer if needed (deduped).
     fn maybe_enqueue_onboard(&self, peer_id: EndpointId) {
-        if !self.work_first || self.leech || self.sybil_leech || self.relay_server_only {
+        if !self.work_first || self.adversary.leech() || self.relay_server_only {
             return;
         }
         let peer_str = peer_id.to_string();
@@ -2191,7 +2160,7 @@ impl Node {
             let mut last_err = None;
             let mut fetched = None;
             for relay_addr in candidates {
-                info!(
+                sim_info!(
                     "sim_event relay_fetch hash={hash} target={provider} via={}",
                     relay_addr.id
                 );
@@ -2317,14 +2286,14 @@ impl Node {
 
         let snap = match outcome {
             "pass" => {
-                info!("sim_event audit_pass peer={peer_id} hash={hash}");
+                sim_info!("sim_event audit_pass peer={peer_id} hash={hash}");
                 self.priority_audit.lock_safe().remove(&peer_id);
                 self.recent_timeout.lock_safe().remove(&peer_id);
                 self.ledger.record_audit_pass(&peer_id.to_string())?
             }
             "mismatch" => {
                 let s = self.ledger.record_audit_mismatch(&peer_id.to_string())?;
-                info!(
+                sim_info!(
                     "sim_event audit_mismatch peer={peer_id} hash={hash} throttled=true trust={}",
                     s.trust_score
                 );
@@ -2339,7 +2308,7 @@ impl Node {
             _ => {
                 let s = self.ledger.record_audit_timeout(&peer_id.to_string())?;
                 self.recent_timeout.lock_safe().insert(peer_id);
-                info!(
+                sim_info!(
                     "sim_event audit_timeout peer={peer_id} hash={hash} throttled={}",
                     s.throttled
                 );
@@ -2406,7 +2375,9 @@ impl Node {
         for (peer_id, addr) in recipients {
             match whisper::send_whisper(self.endpoint(), addr, &receipt).await {
                 Ok(()) => {
-                    info!("sim_event whisper_sent peer={peer_id} suspect={suspect} hash={hash}");
+                    sim_info!(
+                        "sim_event whisper_sent peer={peer_id} suspect={suspect} hash={hash}"
+                    );
                 }
                 Err(err) => {
                     warn!("whisper_sent fail peer={peer_id}: {err:#}");
@@ -2419,7 +2390,7 @@ impl Node {
     /// Pull `hash` onto a healthy peer (exclude throttled / whispered / timed-out); up to 3 tries.
     pub async fn heal_replicate(&self, hash: Hash, exclude: EndpointId) -> Result<()> {
         if !self.heal_allowed_for_hash(hash.as_bytes()) {
-            warn!("sim_event heal_pull fail hash={hash} reason=revoked");
+            sim_warn!("sim_event heal_pull fail hash={hash} reason=revoked");
             return Ok(());
         }
         let candidates = self.peer_addrs.lock_safe().clone();
@@ -2434,7 +2405,7 @@ impl Node {
             .filter(|(id, _)| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
             .collect();
         if targets.is_empty() {
-            warn!("sim_event heal_pull fail hash={hash} reason=no_healthy_peer");
+            sim_warn!("sim_event heal_pull fail hash={hash} reason=no_healthy_peer");
             return Ok(());
         }
         let ranked = self.sort_addrs_by_rtt(targets.into_iter().map(|(_, a)| a).collect());
@@ -2455,7 +2426,7 @@ impl Node {
             .await;
             match reply {
                 Ok(ComputeReply { ok: true, .. }) => {
-                    info!("sim_event heal_pull ok peer={peer_str} hash={hash}");
+                    sim_info!("sim_event heal_pull ok peer={peer_str} hash={hash}");
                     return Ok(());
                 }
                 Ok(ComputeReply {
@@ -2470,7 +2441,7 @@ impl Node {
                 }
             }
         }
-        warn!("sim_event heal_pull fail hash={hash} err={last_err}");
+        sim_warn!("sim_event heal_pull fail hash={hash} err={last_err}");
         Ok(())
     }
 
@@ -2519,7 +2490,7 @@ impl Node {
             hashes.clone(),
             0,
         );
-        if self.bad_uploader {
+        if self.adversary.bad_uploader() {
             self.flags.lock_safe().mark_bad(&enc.video_id);
         }
         let capsule = enc
@@ -2543,12 +2514,7 @@ impl Node {
         let worker_id = self.endpoint_id().to_string();
         self.replicate_hashes(&all_hashes, &worker_id).await?;
 
-        let creator = secret
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let creator = hex::encode(secret.public().as_bytes());
         let ann = crate::whisper::ContentAnnounce {
             content_id: enc.video_id.clone(),
             manifest_hash: Hash::from_bytes(enc.manifest_hash).to_hex(),
@@ -2865,6 +2831,7 @@ async fn fetch_via_temp_store(
     Ok(bytes)
 }
 
+#[cfg(feature = "sim")]
 fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
     tokio::spawn(async move {
         let mut logged: BTreeSet<String> = BTreeSet::new();
@@ -2895,7 +2862,7 @@ fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
                     continue;
                 }
                 if logged.insert(pin.hash.clone()) {
-                    info!("sim_event corruptor_zero hash={}", pin.hash);
+                    sim_info!("sim_event corruptor_zero hash={}", pin.hash);
                 }
             }
         }
@@ -2935,7 +2902,7 @@ async fn run_onboard_peer(
 
     let pins = storage.list_pins()?;
     if pins.is_empty() {
-        warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
         finish();
         return Ok(());
     }
@@ -2945,7 +2912,7 @@ async fn run_onboard_peer(
         .min_by_key(|p| p.size)
         .or_else(|| pins.iter().filter(|p| p.size > 0).min_by_key(|p| p.size));
     let Some(pin) = pin else {
-        warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
         finish();
         return Ok(());
     };
@@ -2968,7 +2935,7 @@ async fn run_onboard_peer(
         Ok(ComputeReply {
             ok: false, error, ..
         }) => {
-            warn!(
+            sim_warn!(
                 "sim_event onboard_fail peer={peer_str} reason=pull err={}",
                 error.unwrap_or_else(|| "unknown".into())
             );
@@ -2976,7 +2943,7 @@ async fn run_onboard_peer(
             return Ok(());
         }
         Err(err) => {
-            warn!("sim_event onboard_fail peer={peer_str} reason=pull err={err:#}");
+            sim_warn!("sim_event onboard_fail peer={peer_str} reason=pull err={err:#}");
             finish();
             return Ok(());
         }
@@ -3017,9 +2984,9 @@ async fn run_onboard_peer(
 
     if outcome == "pass" {
         ledger.mark_onboarded(&peer_str)?;
-        info!("sim_event onboard_pass peer={peer_str} hash={hash}");
+        sim_info!("sim_event onboard_pass peer={peer_str} hash={hash}");
     } else {
-        warn!("sim_event onboard_fail peer={peer_str} reason=audit outcome={outcome}");
+        sim_warn!("sim_event onboard_fail peer={peer_str} reason=audit outcome={outcome}");
     }
     finish();
     Ok(())
@@ -3065,9 +3032,9 @@ fn spawn_provider_gate(
                     let mut need_onboard: Option<EndpointId> = None;
                     let allowed = if refuse_serve || seeding_paused.load(Ordering::Relaxed) {
                         if seeding_paused.load(Ordering::Relaxed) {
-                            info!("sim_event seeding_paused_refuse_get peer={peer:?}");
+                            sim_info!("sim_event seeding_paused_refuse_get peer={peer:?}");
                         } else {
-                            info!("sim_event leech_refuse_get peer={peer:?}");
+                            sim_info!("sim_event leech_refuse_get peer={peer:?}");
                         }
                         false
                     } else {
@@ -3152,18 +3119,6 @@ fn short_id(s: &str) -> String {
     }
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn build_comment_tree(
     store: &crate::comments::CommentStore,
     comments: &[crate::comments::Comment],
@@ -3183,9 +3138,9 @@ fn build_comment_tree(
         nodes.insert(
             h,
             CommentNode {
-                msg_hash: h.iter().map(|b| format!("{b:02x}")).collect(),
-                parent_msg_hash: parent.iter().map(|b| format!("{b:02x}")).collect(),
-                author_pubkey: c.author_pubkey.iter().map(|b| format!("{b:02x}")).collect(),
+                msg_hash: hex::encode(h),
+                parent_msg_hash: hex::encode(parent),
+                author_pubkey: hex::encode(c.author_pubkey),
                 body: c.body.clone(),
                 ts_ms: c.ts_ms,
                 upvotes: store.upvote_sum(&h),
@@ -3212,7 +3167,7 @@ fn build_comment_tree(
     // Attach remaining as replies to parents still in map or as roots.
     let leftover: Vec<_> = nodes.drain().collect();
     for (h, node) in leftover {
-        let parent = parse_hex32(&node.parent_msg_hash).unwrap_or(zero);
+        let parent = crate::util::parse_hex32(&node.parent_msg_hash).unwrap_or(zero);
         let mut attached = false;
         for root in &mut roots {
             if attach_reply(root, parent, node.clone()) {
@@ -3230,7 +3185,7 @@ fn build_comment_tree(
 }
 
 fn attach_reply(node: &mut CommentNode, parent: [u8; 32], child: CommentNode) -> bool {
-    let mine = parse_hex32(&node.msg_hash).unwrap_or([0u8; 32]);
+    let mine = crate::util::parse_hex32(&node.msg_hash).unwrap_or([0u8; 32]);
     if mine == parent {
         node.replies.push(child);
         node.replies.sort_by_key(|a| a.ts_ms);
@@ -3265,10 +3220,6 @@ pub fn parse_peer_addr(s: &str) -> Result<EndpointAddr> {
 struct EscrowPlan {
     holders: Vec<EndpointAddr>,
     threshold: usize,
-}
-
-fn hex_prefix(id: &[u8; 32]) -> String {
-    id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Resolves escrow holder ids to dialable addresses from the peer book.

@@ -19,7 +19,7 @@ use iroh::{
 };
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::pow::{read_msg, write_msg};
 use crate::reciprocity::ReciprocityLedger;
@@ -125,7 +125,7 @@ impl ProtocolHandler for RelayProtocol {
         let open: RelayOpen = match read_msg(&mut recv).await {
             Ok(o) => o,
             Err(err) => {
-                warn!("sim_event relay_reject peer={initiator} reason=decode err={err:#}");
+                sim_warn!("sim_event relay_reject peer={initiator} reason=decode err={err:#}");
                 connection.closed().await;
                 return Ok(());
             }
@@ -149,7 +149,7 @@ impl ProtocolHandler for RelayProtocol {
                 )
                 .await;
                 let _ = send.finish();
-                warn!("sim_event relay_reject peer={initiator} reason=reciprocity_or_onboard");
+                sim_warn!("sim_event relay_reject peer={initiator} reason=reciprocity_or_onboard");
                 connection.closed().await;
                 return Ok(());
             }
@@ -164,7 +164,7 @@ impl ProtocolHandler for RelayProtocol {
             )
             .await;
             let _ = send.finish();
-            warn!("sim_event relay_reject peer={initiator} reason=concurrency");
+            sim_warn!("sim_event relay_reject peer={initiator} reason=concurrency");
             connection.closed().await;
             return Ok(());
         }
@@ -181,7 +181,7 @@ impl ProtocolHandler for RelayProtocol {
                 )
                 .await;
                 let _ = send.finish();
-                warn!("sim_event relay_reject peer={initiator} reason=bad_target");
+                sim_warn!("sim_event relay_reject peer={initiator} reason=bad_target");
                 connection.closed().await;
                 return Ok(());
             }
@@ -198,13 +198,13 @@ impl ProtocolHandler for RelayProtocol {
                 )
                 .await;
                 let _ = send.finish();
-                warn!("sim_event relay_reject peer={initiator} reason=bad_ticket");
+                sim_warn!("sim_event relay_reject peer={initiator} reason=bad_ticket");
                 connection.closed().await;
                 return Ok(());
             }
         };
 
-        info!(
+        sim_info!(
             "sim_event relay_open initiator={initiator} target={target_id} kind={:?}",
             open.kind
         );
@@ -237,7 +237,7 @@ impl ProtocolHandler for RelayProtocol {
 
         match result {
             Ok(n) => {
-                info!("sim_event relay_bytes n={n} peer={initiator} target={target_id}");
+                sim_info!("sim_event relay_bytes n={n} peer={initiator} target={target_id}");
                 if n > 0 {
                     let _ = self.ledger.record_served(&initiator_str, n);
                 }

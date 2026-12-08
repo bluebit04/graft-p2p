@@ -345,14 +345,13 @@ pub fn combine_grants(
                     shares.push(share);
                 }
             }
-            Err(err) => warn!("rejected lease grant from {}: {err:#}", hex8(&grant.holder)),
+            Err(err) => warn!(
+                "rejected lease grant from {}: {err:#}",
+                crate::util::hex_prefix(&grant.holder)
+            ),
         }
     }
     escrow::combine(&shares, &capsule.escrow_commitments)
-}
-
-fn hex8(id: &[u8; 32]) -> String {
-    id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Ask one remote holder for a grant.
@@ -411,13 +410,16 @@ pub async fn acquire_content_key(
         if *holder == me {
             match grant_for_request(endpoint.secret_key(), vanguard, &req) {
                 Ok(g) => grants.push(g),
-                Err(err) => failures.push(format!("{}: {err:#}", hex8(holder))),
+                Err(err) => failures.push(format!("{}: {err:#}", crate::util::hex_prefix(holder))),
             }
             continue;
         }
         let endpoint = endpoint.clone();
         let Some(peer) = directory.addr_of(holder) else {
-            failures.push(format!("{}: unresolvable holder id", hex8(holder)));
+            failures.push(format!(
+                "{}: unresolvable holder id",
+                crate::util::hex_prefix(holder)
+            ));
             continue;
         };
         let req = req.clone();
@@ -444,7 +446,9 @@ pub async fn acquire_content_key(
         };
         match joined {
             Ok((_, Ok(grant))) => grants.push(grant),
-            Ok((holder, Err(err))) => failures.push(format!("{}: {err:#}", hex8(&holder))),
+            Ok((holder, Err(err))) => {
+                failures.push(format!("{}: {err:#}", crate::util::hex_prefix(&holder)))
+            }
             Err(err) => failures.push(format!("lease task failed: {err}")),
         }
         now = now_ms();

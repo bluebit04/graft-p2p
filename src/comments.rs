@@ -13,7 +13,7 @@ use iroh::{
 };
 use rusqlite::Connection as SqliteConnection;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::pow::{self, PowConfig};
 use crate::reciprocity::ReciprocityLedger;
@@ -289,7 +289,7 @@ impl CommentStore {
             "INSERT OR IGNORE INTO comments(hash, video_id, body, blob) VALUES (?1,?2,?3,?4)",
             rusqlite::params![hex::encode(hash), c.video_id, c.body, blob],
         )?;
-        info!(
+        sim_info!(
             "sim_event comment_post video={} hash={}",
             c.video_id,
             hex::encode(hash)
@@ -310,7 +310,7 @@ impl CommentStore {
             )?;
         }
         self.hidden.lock_safe().insert(t.comment_hash);
-        info!(
+        sim_info!(
             "sim_event comment_hide hash={}",
             hex::encode(t.comment_hash)
         );
@@ -430,22 +430,6 @@ impl CommentStore {
     }
 }
 
-mod hex {
-    pub fn encode(bytes: [u8; 32]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    pub fn decode(s: &str) -> Result<Vec<u8>, ()> {
-        if !s.len().is_multiple_of(2) {
-            return Err(());
-        }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
-            .collect()
-    }
-}
-
 fn parse_hash32(s: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(s).ok()?;
     if bytes.len() != 32 {
@@ -527,11 +511,11 @@ async fn handle_msg(
             }
             // Brigader-style spam: no reciprocity/micropoW and body starts with SPAM
             if c.body.starts_with("SPAM") && !has_reciprocity && !micropow_ok {
-                info!("sim_event comment_spam_blocked peer={peer}");
+                sim_info!("sim_event comment_spam_blocked peer={peer}");
                 bail!("spam blocked");
             }
             if c.body.starts_with("SPAM") && !has_reciprocity {
-                info!("sim_event comment_spam_blocked peer={peer}");
+                sim_info!("sim_event comment_spam_blocked peer={peer}");
                 bail!("spam blocked");
             }
             proto.store.insert_comment(&c)?;
@@ -544,7 +528,7 @@ async fn handle_msg(
         CommentMsg::Spam(s) => {
             let w = proto.store.record_spam(&s).unwrap_or(0.0);
             if w >= SPAM_WEIGHT_THRESHOLD {
-                info!(
+                sim_info!(
                     "sim_event comment_spam_blocked hash={}",
                     hex::encode(s.comment_hash)
                 );

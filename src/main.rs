@@ -1,21 +1,25 @@
 //! Graft — reciprocal P2P storage & compute node (CLI).
 
-use std::{
-    net::IpAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+// Without `sim` there is no identity-cycling restart, so the run loop executes once.
+#![cfg_attr(
+    not(feature = "sim"),
+    allow(clippy::never_loop, clippy::useless_vec, unused_mut)
+)]
+
+use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "sim")]
+use graft::sim_driver::{self, SimDriverConfig};
 use graft::{
+    adversary::Adversary,
+    discovery::{self, DiscoveryConfig},
     gateway,
     p2p::{GraftRelayMode, NatKind, Node, NodeConfig},
-    sim_driver::{self, SimDriverConfig},
 };
 
 #[derive(Debug, Parser)]
@@ -64,7 +68,8 @@ struct Cli {
     #[arg(long, global = true)]
     bootstrap_http: Option<String>,
 
-    /// Seconds between autonomous upload+transcode jobs (0 = disabled).
+    /// Sim only: seconds between autonomous upload+transcode jobs (0 = disabled).
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = 0)]
     auto_upload_secs: u64,
 
@@ -72,23 +77,28 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     auto_audit_secs: u64,
 
-    /// File used by --auto-upload-secs / --sim-driver uploads.
+    /// Sim only: file used by --auto-upload-secs uploads.
+    #[cfg(feature = "sim")]
     #[arg(long)]
     upload_file: Option<PathBuf>,
 
-    /// Enable sim driver defaults (upload=20s, audit=15s) when intervals are 0.
+    /// Sim only: enable sim driver defaults (upload=20s, audit=15s) when intervals are 0.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false)]
     sim_driver: bool,
 
-    /// Adversarial: refuse blob GET and compute jobs; fetch aggressively.
+    /// Sim only, adversarial: refuse blob GET and compute jobs; fetch aggressively.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false, conflicts_with_all = ["corruptor", "sybil_leech"])]
     leech: bool,
 
-    /// Adversarial: periodically zero pinned blob `.data` files.
+    /// Sim only, adversarial: periodically zero pinned blob `.data` files.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false, conflicts_with = "sybil_leech")]
     corruptor: bool,
 
-    /// Sybil-leech: leech + refuse audits; cycle PoW identity after ≥3 unique rejects.
+    /// Sim only: leech + refuse audits; cycle PoW identity after >=3 unique rejects.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false)]
     sybil_leech: bool,
 
@@ -136,11 +146,13 @@ struct Cli {
     #[arg(long, default_value_t = 3.0)]
     flag_threshold: f64,
 
-    /// Sim role: publishes a violating video for pause→revoke.
+    /// Sim only: publishes a violating video for pause->revoke.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false)]
     bad_uploader: bool,
 
-    /// Sim role: low-reciprocity mass-flag / comment spam.
+    /// Sim only: low-reciprocity mass-flag / comment spam.
+    #[cfg(feature = "sim")]
     #[arg(long, default_value_t = false)]
     brigader: bool,
 
@@ -154,7 +166,8 @@ struct Cli {
     http_listen: String,
 }
 
-fn wipe_identity(data_dir: &Path) {
+#[cfg(feature = "sim")]
+fn wipe_identity(data_dir: &std::path::Path) {
     for name in ["secret.key", "pow.nonce"] {
         let path = data_dir.join(name);
         match std::fs::remove_file(&path) {
@@ -165,10 +178,27 @@ fn wipe_identity(data_dir: &Path) {
     }
 }
 
-fn build_config(cli: &Cli) -> NodeConfig {
+/// Simulation roles from the CLI (only exists in `sim` builds).
+#[cfg(feature = "sim")]
+fn adversary_from(cli: &Cli) -> Adversary {
     let corruptor = cli.corruptor && !cli.relay_server_only;
     let sybil_leech = cli.sybil_leech && !cli.relay_server_only;
     let leech = (cli.leech || sybil_leech) && !corruptor && !cli.relay_server_only;
+    Adversary {
+        leech: leech && !sybil_leech,
+        corruptor,
+        sybil_leech,
+        bad_uploader: cli.bad_uploader && !cli.relay_server_only,
+        brigader: cli.brigader && !cli.relay_server_only,
+    }
+}
+
+#[cfg(not(feature = "sim"))]
+fn adversary_from(_cli: &Cli) -> Adversary {
+    Adversary::default()
+}
+
+fn build_config(cli: &Cli) -> NodeConfig {
     let nat = NatKind::parse(&cli.nat);
     let relay_mode = GraftRelayMode::parse(&cli.relay_mode);
     NodeConfig {
@@ -181,9 +211,7 @@ fn build_config(cli: &Cli) -> NodeConfig {
         quota_mb: cli.quota_mb,
         max_debt_bytes: cli.max_debt_bytes,
         peers: cli.peers.clone(),
-        leech: leech && !sybil_leech,
-        corruptor,
-        sybil_leech,
+        adversary: adversary_from(cli),
         work_first: cli.work_first && !cli.relay_server_only,
         pow_c1: cli.pow_c1,
         pow_c2: cli.pow_c2,
@@ -194,8 +222,6 @@ fn build_config(cli: &Cli) -> NodeConfig {
         vanguard: cli.vanguard && !cli.relay_server_only,
         vanguard_threshold: cli.vanguard_threshold.max(1),
         flag_threshold: cli.flag_threshold,
-        bad_uploader: cli.bad_uploader && !cli.relay_server_only,
-        brigader: cli.brigader && !cli.relay_server_only,
         region: cli.region.clone(),
         http_listen: cli.http_listen.clone(),
     }
@@ -211,8 +237,10 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let mut auto_upload_secs = cli.auto_upload_secs;
     let mut auto_audit_secs = cli.auto_audit_secs;
+    #[cfg(feature = "sim")]
+    let mut auto_upload_secs = cli.auto_upload_secs;
+    #[cfg(feature = "sim")]
     if cli.sim_driver {
         if auto_upload_secs == 0 {
             auto_upload_secs = 20;
@@ -222,15 +250,15 @@ async fn main() -> Result<()> {
         }
     }
 
-    let sybil_leech = cli.sybil_leech && !cli.relay_server_only;
-    let leech = (cli.leech || sybil_leech)
-        && !(cli.corruptor && !cli.relay_server_only)
-        && !cli.relay_server_only;
     let config = build_config(&cli);
+    let sybil_leech = config.adversary.sybil_leech();
 
-    // Dedicated relay servers do not run the sim upload/audit driver.
+    // Dedicated relay servers do not run discovery audits or the sim workload.
     if cli.relay_server_only {
-        auto_upload_secs = 0;
+        #[cfg(feature = "sim")]
+        {
+            auto_upload_secs = 0;
+        }
         auto_audit_secs = 0;
     }
 
@@ -243,15 +271,12 @@ async fn main() -> Result<()> {
         let node = Node::start(config.clone()).await?;
         let status = node.status()?;
         info!(
-            "ready node_id={} ticket={} peers={:?} max_debt_bytes={} advertise={} leech={} sybil={} corruptor={} work_first={} nat={} relay_mode={} region={}",
+            "ready node_id={} ticket={} peers={:?} max_debt_bytes={} advertise={} work_first={} nat={} relay_mode={} region={}",
             status.node_id,
             status.ticket,
             status.peers,
             status.max_debt_bytes,
             config.advertise,
-            leech,
-            sybil_leech,
-            config.corruptor,
             config.work_first,
             config.nat.as_str(),
             config.relay_mode.as_str(),
@@ -259,27 +284,34 @@ async fn main() -> Result<()> {
         );
 
         let node = Arc::new(node);
-        let driver = sim_driver::spawn(
+        let mut drivers = vec![discovery::spawn(
             node.clone(),
-            SimDriverConfig {
+            DiscoveryConfig {
                 bootstrap_http: cli.bootstrap_http.clone(),
                 relay_http: cli.relay_http.clone(),
-                auto_upload_secs,
                 auto_audit_secs,
-                upload_file: cli.upload_file.clone(),
-                leech,
-                sybil_leech,
                 target_peers: if cli.relay_server_only {
                     0
                 } else {
                     cli.target_peers
                 },
-                reset_tx: sybil_leech.then_some(reset_tx),
-                vanguard: config.vanguard,
-                bad_uploader: config.bad_uploader,
-                brigader: config.brigader,
             },
-        );
+        )];
+        #[cfg(feature = "sim")]
+        drivers.push(sim_driver::spawn(
+            node.clone(),
+            SimDriverConfig {
+                bootstrap_http: cli.bootstrap_http.clone(),
+                auto_upload_secs,
+                auto_audit_secs,
+                upload_file: cli.upload_file.clone(),
+                leech: config.adversary.leech(),
+                sybil_leech,
+                reset_tx: sybil_leech.then_some(reset_tx),
+            },
+        ));
+        #[cfg(not(feature = "sim"))]
+        drop(reset_tx);
 
         let mut http = tokio::spawn(gateway::serve(node.clone(), config.bind, config.http_port));
 
@@ -301,7 +333,7 @@ async fn main() -> Result<()> {
                         "http"
                     }
                     Ok(Err(err)) => {
-                        driver.abort();
+                        drivers.iter().for_each(|d| d.abort());
                         if let Some(h) = gateway_http.take() {
                             h.abort();
                         }
@@ -312,7 +344,7 @@ async fn main() -> Result<()> {
                         return Err(err);
                     }
                     Err(err) => {
-                        driver.abort();
+                        drivers.iter().for_each(|d| d.abort());
                         if let Some(h) = gateway_http.take() {
                             h.abort();
                         }
@@ -337,7 +369,7 @@ async fn main() -> Result<()> {
                         "gateway_http"
                     }
                     Ok(Err(err)) => {
-                        driver.abort();
+                        drivers.iter().for_each(|d| d.abort());
                         http.abort();
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         if let Some(node) = Arc::into_inner(node) {
@@ -346,7 +378,7 @@ async fn main() -> Result<()> {
                         return Err(err);
                     }
                     Err(err) => {
-                        driver.abort();
+                        drivers.iter().for_each(|d| d.abort());
                         http.abort();
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         if let Some(node) = Arc::into_inner(node) {
@@ -358,7 +390,7 @@ async fn main() -> Result<()> {
             }
             ok = reset_rx.wait_for(|v| *v), if sybil_leech => {
                 if ok.is_ok() {
-                    info!("sim_event sybil_reset");
+                    info!("sybil_reset requested by sim driver");
                     "sybil_reset"
                 } else {
                     "ctrl_c"
@@ -370,7 +402,7 @@ async fn main() -> Result<()> {
         if let Some(h) = gateway_http.take() {
             h.abort();
         }
-        driver.abort();
+        drivers.iter().for_each(|d| d.abort());
         // Give aborting tasks a moment to drop Arc refs.
         tokio::time::sleep(Duration::from_millis(50)).await;
         match Arc::into_inner(node) {
@@ -382,6 +414,7 @@ async fn main() -> Result<()> {
             None => warn!("node Arc still held after {exit_reason}; skipping clean shutdown"),
         }
 
+        #[cfg(feature = "sim")]
         if exit_reason == "sybil_reset" {
             wipe_identity(&config.data_dir);
             continue;

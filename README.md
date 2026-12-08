@@ -142,8 +142,13 @@ More detail is in [client/README.md](client/README.md).
 
 Requires [Shadow](https://shadow.github.io/) installed separately.
 
+The simulation workload, adversarial roles (`--leech`, `--corruptor`, `--sybil-leech`,
+`--bad-uploader`, `--brigader`, `--sim-driver`) and `sim_event` log lines exist only when the
+crate is built with the `sim` feature. A normal build has none of them, so a release binary cannot
+be told to misbehave.
+
 ```bash
-cargo build --release
+cargo build --release --features sim --target-dir target/sim
 python3 sim/generate_shadow.py --nodes 1000 --duration 300s   # writes sim/shadow.yaml
 shadow --data-directory runs/shadow.data sim/shadow.yaml
 python3 sim/parse_results.py                                  # summarize metrics

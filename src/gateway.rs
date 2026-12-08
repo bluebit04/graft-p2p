@@ -67,7 +67,7 @@ pub fn load_or_create_token(data_dir: &FsPath) -> Result<String> {
         }
     }
     let raw: [u8; 32] = rand::random();
-    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let token = hex::encode(raw);
     write_private(&path, token.as_bytes())?;
     Ok(token)
 }
@@ -460,7 +460,10 @@ async fn api_comment(
     Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let parent = body.parent_msg_hash.as_deref().and_then(parse_hex32_opt);
+    let parent = body
+        .parent_msg_hash
+        .as_deref()
+        .and_then(crate::util::parse_hex32);
     let hash = state
         .node
         .post_comment(&id, body.body, parent)
@@ -931,18 +934,6 @@ async fn read_publish_multipart(
     }
     let data = file.ok_or_else(|| ApiError::bad_request("multipart must include file"))?;
     Ok((data, title, description))
-}
-
-fn parse_hex32_opt(s: &str) -> Option<[u8; 32]> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 struct ApiError {

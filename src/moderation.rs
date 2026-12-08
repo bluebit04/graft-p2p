@@ -6,7 +6,6 @@ use std::sync::Mutex;
 
 use iroh::{EndpointId, PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
-use tracing::info;
 
 use crate::reciprocity::ReciprocityLedger;
 use crate::vanguard::{ModerationKind, SharedVanguard};
@@ -126,17 +125,17 @@ impl FlagAggregator {
             return entry.provisional;
         }
         entry.weights.insert(flag.reporter, weight);
-        info!(
+        sim_info!(
             "sim_event flag_cast peer={} video={} weight={weight:.3}",
             EndpointId::from_bytes(&flag.reporter)
                 .map(|e| e.to_string())
-                .unwrap_or_else(|_| hex_id(&flag.reporter)),
+                .unwrap_or_else(|_| crate::util::hex32(&flag.reporter)),
             flag.video_id
         );
         let sum: f64 = entry.weights.values().sum();
         if !entry.provisional && sum >= self.threshold {
             entry.provisional = true;
-            info!(
+            sim_info!(
                 "sim_event provisional_pause video={} weight_sum={sum:.3}",
                 flag.video_id
             );
@@ -175,19 +174,15 @@ pub fn new_shared(threshold: f64) -> SharedFlags {
     std::sync::Arc::new(Mutex::new(FlagAggregator::new(threshold)))
 }
 
-fn hex_id(b: &[u8; 32]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// Apply false-flag penalties after an honest video is UNPAUSEd.
 pub fn penalize_false_flags(ledger: &ReciprocityLedger, flags: &FlagAggregator, video_id: &str) {
     for reporter in flags.reporters(video_id) {
-        let id = hex_id(&reporter);
+        let id = crate::util::hex32(&reporter);
         if let Err(err) = ledger.apply_false_flag_penalty(&id) {
             tracing::warn!("false_flag_penalty fail peer={id}: {err:#}");
             continue;
         }
-        info!("sim_event false_flag_penalty peer={id} video={video_id}");
+        sim_info!("sim_event false_flag_penalty peer={id} video={video_id}");
     }
 }
 

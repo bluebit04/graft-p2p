@@ -8,10 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
-use tracing::info;
 
 use crate::{escrow::EscrowShare, manifest::KeyCapsule};
 
@@ -161,13 +160,13 @@ impl VanguardState {
         self.videos.insert(video_id.to_string(), next);
         match kind {
             ModerationKind::Pause => {
-                info!("sim_event video_pause video={video_id} seq={seq}");
+                sim_info!("sim_event video_pause video={video_id} seq={seq}");
             }
             ModerationKind::Unpause => {
-                info!("sim_event video_unpause video={video_id} seq={seq}");
+                sim_info!("sim_event video_unpause video={video_id} seq={seq}");
             }
             ModerationKind::Revoke => {
-                info!("sim_event video_revoke video={video_id} seq={seq}");
+                sim_info!("sim_event video_revoke video={video_id} seq={seq}");
             }
         }
     }
@@ -180,14 +179,8 @@ pub fn new_shared(is_vanguard: bool, threshold: usize) -> SharedVanguard {
 }
 
 pub fn parse_endpoint_id_hex(s: &str) -> Result<[u8; 32]> {
-    let s = s.trim();
-    if s.len() != 64 {
-        bail!("endpoint id hex length {}", s.len());
-    }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).context("endpoint hex")?;
-    }
+    hex::decode_to_slice(s.trim(), &mut out).context("endpoint id hex")?;
     Ok(out)
 }
 
