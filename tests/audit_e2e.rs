@@ -100,3 +100,47 @@ async fn only_peers_that_pinned_for_us_are_audit_targets() {
     let res = a.audit_peer(target, hash).await.unwrap();
     assert!(res.passed, "{res:?}");
 }
+
+/// A corruptor's inline-sized blobs have no payload file to overwrite, so the sim hook
+/// must still make the peer fail an audit on them.
+#[cfg(feature = "sim")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_small_blob_is_caught() {
+    let (a, b, _root) = pair("inline").await;
+    let hash = a
+        .import_bytes(Bytes::from(vec![0x42u8; 300]))
+        .await
+        .unwrap();
+    b.fetch_blob(hash, a.local_addr()).await.unwrap();
+    assert!(a.audit_peer(b.local_addr(), hash).await.unwrap().passed);
+
+    b.storage().sim_corrupt(hash);
+    let res = a.audit_peer(b.local_addr(), hash).await.unwrap();
+    assert_eq!(res.outcome, "mismatch", "{res:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotted_local_copy_is_never_used_to_accuse_a_peer() {
+    let (a, b, root) = pair("rot").await;
+    let hash = a.import_bytes(payload(8)).await.unwrap();
+    b.fetch_blob(hash, a.local_addr()).await.unwrap();
+    assert!(a.storage().verify_local(hash).await.unwrap());
+
+    // Bit-rot on the auditor's own disk: the honest peer must not be blamed for it.
+    let data = root
+        .join("a")
+        .join("blobs")
+        .join("data")
+        .join(format!("{}.data", hash.to_hex()));
+    std::fs::write(&data, vec![0u8; 48 * 1024]).unwrap();
+    assert!(!a.storage().verify_local(hash).await.unwrap());
+
+    let err = a.audit_peer(b.local_addr(), hash).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("failed verification"),
+        "{err:#}"
+    );
+    let counters = a.status().unwrap().counters;
+    assert_eq!(counters.get("audit.skip_local_damaged"), Some(&1));
+    assert_eq!(counters.get("audit.mismatch"), None);
+}

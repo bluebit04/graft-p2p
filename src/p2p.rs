@@ -620,8 +620,18 @@ impl Node {
             let counters = node.counters.clone();
             let ticket = node.ticket().to_string();
             tokio::spawn(async move {
+                // Peers that keep failing onboarding (leeches, dead links) are retried
+                // with exponential backoff instead of on every blocked GET.
+                let mut cooling: HashMap<EndpointId, (std::time::Instant, u32)> = HashMap::new();
                 while let Some(peer_id) = onboard_rx.recv().await {
-                    if let Err(err) = run_onboard_peer(
+                    if let Some((until, _)) = cooling.get(&peer_id)
+                        && std::time::Instant::now() < *until
+                    {
+                        counters.inc("onboard.backoff");
+                        inflight.lock_safe().remove(&peer_id);
+                        continue;
+                    }
+                    let result = run_onboard_peer(
                         &endpoint,
                         &storage,
                         &ledger,
@@ -631,9 +641,22 @@ impl Node {
                         &ticket,
                         peer_id,
                     )
-                    .await
-                    {
-                        warn!("onboard_peer {peer_id} err={err:#}");
+                    .await;
+                    match result {
+                        Ok(OnboardOutcome::Onboarded | OnboardOutcome::NothingToPush) => {
+                            cooling.remove(&peer_id);
+                        }
+                        Ok(OnboardOutcome::Failed) => {
+                            let fails = cooling.get(&peer_id).map_or(0, |(_, n)| *n) + 1;
+                            cooling.insert(
+                                peer_id,
+                                (std::time::Instant::now() + onboard_backoff(fails), fails),
+                            );
+                        }
+                        Err(err) => {
+                            inflight.lock_safe().remove(&peer_id);
+                            warn!("onboard_peer {peer_id} err={err:#}");
+                        }
                     }
                 }
             });
@@ -2292,6 +2315,12 @@ impl Node {
             .await
             .context("read local challenge slice")?;
 
+        // Our own copy is the reference; if it has rotted we must not blame the peer.
+        if !self.storage.verify_local(hash).await? {
+            self.counters.inc("audit.skip_local_damaged");
+            bail!("local copy of {hash} failed verification; not auditing {peer_id} with it");
+        }
+
         info!("auditing peer {peer_id} hash={hash} offset={offset} length={length}");
 
         // Inconclusive answers (unreadable, refused, garbled) are re-verified a couple of
@@ -2944,7 +2973,15 @@ fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
                     .join("blobs")
                     .join("data")
                     .join(format!("{}.data", pin.hash));
+                // Whatever the store does with the payload, this node's ranged reads (and
+                // so its audit answers) now return zeros.
+                if let Ok(hash) = pin.hash.parse::<Hash>() {
+                    storage.sim_corrupt(hash);
+                }
                 if !path.exists() {
+                    if logged.insert(pin.hash.clone()) {
+                        sim_info!("sim_event corruptor_zero hash={} inline=true", pin.hash);
+                    }
                     continue;
                 }
                 let size = pin
@@ -2965,6 +3002,20 @@ fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
 
 const ONBOARD_PIN_MAX_BYTES: u64 = 256 * 1024;
 
+/// How an onboarding attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardOutcome {
+    Onboarded,
+    /// We hold nothing to push yet; not the peer's fault, retried once we do.
+    NothingToPush,
+    Failed,
+}
+
+/// Exponential retry delay after `fails` consecutive onboarding failures.
+fn onboard_backoff(fails: u32) -> Duration {
+    Duration::from_secs((1u64 << fails.min(6)).min(60))
+}
+
 /// Push a small pin to `peer_id`, audit it, and mark onboarded on pass.
 async fn run_onboard_peer(
     endpoint: &Endpoint,
@@ -2975,7 +3026,7 @@ async fn run_onboard_peer(
     counters: &Counters,
     provider_ticket: &str,
     peer_id: EndpointId,
-) -> Result<()> {
+) -> Result<OnboardOutcome> {
     let peer_str = peer_id.to_string();
     let finish = || {
         inflight.lock_safe().remove(&peer_id);
@@ -2983,7 +3034,7 @@ async fn run_onboard_peer(
 
     if ledger.is_onboarded(&peer_str).unwrap_or(false) {
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::Onboarded);
     }
 
     // Prefer a remembered ticket addr; fall back to id-only (iroh may reuse
@@ -2997,10 +3048,10 @@ async fn run_onboard_peer(
 
     let pins = storage.list_pins()?;
     if pins.is_empty() {
-        counters.inc("onboard.fail.no_pins");
-        sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        counters.inc("onboard.defer.no_pins");
+        sim_info!("sim_event onboard_defer peer={peer_str} reason=no_pins");
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::NothingToPush);
     }
     let pin = pins
         .iter()
@@ -3008,10 +3059,10 @@ async fn run_onboard_peer(
         .min_by_key(|p| p.size)
         .or_else(|| pins.iter().filter(|p| p.size > 0).min_by_key(|p| p.size));
     let Some(pin) = pin else {
-        counters.inc("onboard.fail.no_pins");
-        sim_warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        counters.inc("onboard.defer.no_pins");
+        sim_info!("sim_event onboard_defer peer={peer_str} reason=no_pins");
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::NothingToPush);
     };
     let hash: Hash = pin
         .hash
@@ -3040,13 +3091,13 @@ async fn run_onboard_peer(
                 error.unwrap_or_else(|| "unknown".into())
             );
             finish();
-            return Ok(());
+            return Ok(OnboardOutcome::Failed);
         }
         Err(err) => {
             counters.inc("onboard.fail.pull_transport");
             sim_warn!("sim_event onboard_fail peer={peer_str} reason=pull_transport err={err:#}");
             finish();
-            return Ok(());
+            return Ok(OnboardOutcome::Failed);
         }
     }
 
@@ -3054,6 +3105,11 @@ async fn run_onboard_peer(
         Some(s) => s,
         None => storage.get_bytes(hash).await?.len() as u64,
     };
+    if !storage.verify_local(hash).await? {
+        counters.inc("onboard.skip_local_damaged");
+        finish();
+        return Ok(OnboardOutcome::NothingToPush);
+    }
     let (offset, length) = audit::pick_challenge_range(size)?;
     let expected = storage
         .read_range(hash, offset, length as u64)
@@ -3062,10 +3118,11 @@ async fn run_onboard_peer(
 
     let (outcome, reason) = audit::challenge_peer(endpoint, addr, hash, &expected, offset).await;
     counters.inc(format!("onboard.audit.{}", outcome.as_str()));
-    if outcome.is_pass() {
+    let result = if outcome.is_pass() {
         ledger.mark_onboarded(&peer_str)?;
         counters.inc("onboard.pass");
         sim_info!("sim_event onboard_pass peer={peer_str} hash={hash}");
+        OnboardOutcome::Onboarded
     } else {
         counters.inc(format!("onboard.fail.audit_{}", outcome.as_str()));
         sim_warn!(
@@ -3073,9 +3130,10 @@ async fn run_onboard_peer(
             outcome.as_str(),
             reason.map(|r| r.as_str()).unwrap_or("none")
         );
-    }
+        OnboardOutcome::Failed
+    };
     finish();
-    Ok(())
+    Ok(result)
 }
 
 fn spawn_provider_gate(
@@ -3324,5 +3382,16 @@ impl HolderDirectory for PeerDirectory {
             return Some(addr.clone());
         }
         Some(EndpointAddr::new(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_backoff_doubles_up_to_a_minute() {
+        let secs: Vec<u64> = (1..=9).map(|n| onboard_backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![2, 4, 8, 16, 32, 60, 60, 60, 60]);
     }
 }

@@ -20,6 +20,9 @@ pub struct BlobStorage {
     quota_bytes: u64,
     meta: Mutex<Connection>,
     meta_path: PathBuf,
+    /// Simulation-only: blobs whose stored bytes a corruptor has silently destroyed.
+    #[cfg(feature = "sim")]
+    corrupted: Mutex<std::collections::HashSet<Hash>>,
 }
 
 impl BlobStorage {
@@ -53,6 +56,8 @@ impl BlobStorage {
             quota_bytes: quota_mb.saturating_mul(1024 * 1024),
             meta: Mutex::new(meta),
             meta_path,
+            #[cfg(feature = "sim")]
+            corrupted: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -212,12 +217,52 @@ impl BlobStorage {
         }
     }
 
+    /// Simulation-only: the bytes of `hash` are now garbage as far as this node can tell.
+    ///
+    /// Small blobs live inline in the store's metadata database, so a corruptor cannot
+    /// damage them by overwriting payload files; this makes every ranged read of the blob
+    /// return zeros regardless of how the store keeps it.
+    #[cfg(feature = "sim")]
+    pub fn sim_corrupt(&self, hash: Hash) {
+        self.corrupted.lock_safe().insert(hash);
+    }
+
+    /// Re-hash the local copy and compare it with its content address.
+    ///
+    /// An auditor derives the expected answer from its own copy, so a copy that has rotted
+    /// would make it accuse honest peers. Streams the blob, so memory use stays constant.
+    pub async fn verify_local(&self, hash: Hash) -> Result<bool> {
+        #[cfg(feature = "sim")]
+        if self.corrupted.lock_safe().contains(&hash) {
+            return Ok(false);
+        }
+        use tokio::io::AsyncReadExt;
+        let mut reader = self.store.blobs().reader(hash);
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("read {hash} for verification"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().as_bytes() == hash.as_bytes())
+    }
+
     /// Read an exact byte range from a local blob.
     pub async fn read_range(&self, hash: Hash, offset: u64, length: u64) -> Result<Bytes> {
         if length == 0 {
             return Ok(Bytes::new());
         }
         let end = offset.checked_add(length).context("range end overflow")?;
+        #[cfg(feature = "sim")]
+        if self.corrupted.lock_safe().contains(&hash) {
+            return Ok(Bytes::from(vec![0u8; length as usize]));
+        }
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut reader = self.store.blobs().reader(hash);
         reader

@@ -223,6 +223,9 @@ def main() -> int:
                 c["sybil_refuse_audit"] += 1
             if "sim_event sybil_reset" in line:
                 c["sybil_reset"] += 1
+            if "sim_event onboard_defer" in line:
+                rm = re.search(r"reason=(\w+)", line)
+                c[f"onboard_defer.{rm.group(1) if rm else 'unknown'}"] += 1
             if "sim_event onboard_pass" in line:
                 c["onboard_pass"] += 1
             elif "sim_event onboard_fail" in line:
@@ -419,6 +422,9 @@ def main() -> int:
     print("--- onboarding failures by reason ---")
     for key in sorted(k for k in totals if k.startswith("onboard_fail.")):
         print(f"{key[len('onboard_fail.'):]:<32}{totals[key]}")
+    print("--- onboarding deferred (nothing to push yet) ---")
+    for key in sorted(k for k in totals if k.startswith("onboard_defer.")):
+        print(f"{key[len('onboard_defer.'):]:<32}{totals[key]}")
     print()
     print("--- by role ---")
     for role in sorted(role_agg.keys()):
