@@ -57,6 +57,7 @@ client/.vscode/*
 !client/.vscode/extensions.json
 .idea/
 .claude/
+.cursor/
 .DS_Store
 *.swp
 *.swo
