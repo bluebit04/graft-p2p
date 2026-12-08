@@ -14,6 +14,10 @@ const TRUST_PASS_DELTA: i64 = 10;
 const TRUST_FAIL_DELTA: i64 = 30;
 const TRUST_MIN: i64 = 0;
 const TRUST_MAX: i64 = 100;
+/// Consecutive audits that could neither pass nor fail the peer (unreadable, refused,
+/// garbled) before the peer is treated as having failed: a node that can never prove
+/// it holds data is not storing it.
+pub const CONTAINMENT_LIMIT: u64 = 3;
 
 /// Per-peer ledger snapshot for status / HTTP responses.
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +64,14 @@ impl ReciprocityLedger {
                 throttled INTEGER NOT NULL DEFAULT 0,
                 onboarded INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             -- Blobs a peer confirmed it pinned at our request. Storage audits may only
+             -- challenge a peer for a blob it committed to hold.
+             CREATE TABLE IF NOT EXISTS peer_assignments (
+                node_id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                assigned_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (node_id, hash)
              );",
         )?;
         let _ = conn.execute(
@@ -76,6 +88,10 @@ impl ReciprocityLedger {
         );
         let _ = conn.execute(
             "ALTER TABLE peer_ledger ADD COLUMN onboarded INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE peer_ledger ADD COLUMN audits_contained INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -221,6 +237,7 @@ impl ReciprocityLedger {
             conn.execute(
                 "UPDATE peer_ledger
                  SET audits_passed = audits_passed + 1,
+                     audits_contained = 0,
                      trust_score = ?1,
                      throttled = 0,
                      updated_at = datetime('now')
@@ -244,6 +261,7 @@ impl ReciprocityLedger {
             conn.execute(
                 "UPDATE peer_ledger
                  SET audits_failed = audits_failed + 1,
+                     audits_contained = 0,
                      trust_score = ?1,
                      throttled = 1,
                      updated_at = datetime('now')
@@ -269,8 +287,76 @@ impl ReciprocityLedger {
         self.peer_snapshot(node_id)
     }
 
+    /// An audit that was inconclusive even after re-verification. Costs nothing until
+    /// [`CONTAINMENT_LIMIT`] of them happen in a row, then counts as a failed audit.
+    /// Returns the snapshot and whether it escalated to a failure.
+    pub fn record_audit_contained(&self, node_id: &str) -> Result<(PeerLedgerStatus, bool)> {
+        self.ensure_peer(node_id)?;
+        let contained: u64 = {
+            let conn = self.conn.lock_safe();
+            conn.execute(
+                "UPDATE peer_ledger
+                 SET audits_contained = audits_contained + 1, updated_at = datetime('now')
+                 WHERE node_id = ?1",
+                [node_id],
+            )?;
+            conn.query_row(
+                "SELECT audits_contained FROM peer_ledger WHERE node_id = ?1",
+                [node_id],
+                |row| row.get::<_, i64>(0),
+            )? as u64
+        };
+        if contained >= CONTAINMENT_LIMIT {
+            return Ok((self.record_audit_mismatch(node_id)?, true));
+        }
+        Ok((self.peer_snapshot(node_id)?, false))
+    }
+
+    /// Consecutive inconclusive audits since the last conclusive one.
+    pub fn contained_count(&self, node_id: &str) -> Result<u64> {
+        let conn = self.conn.lock_safe();
+        Ok(conn
+            .query_row(
+                "SELECT audits_contained FROM peer_ledger WHERE node_id = ?1",
+                [node_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64)
+    }
+
     pub fn record_audit_fail(&self, node_id: &str) -> Result<PeerLedgerStatus> {
         self.record_audit_mismatch(node_id)
+    }
+
+    /// Remember that `node_id` confirmed it pinned `hash` for us.
+    pub fn record_assignment(&self, node_id: &str, hash: &str) -> Result<()> {
+        self.conn.lock_safe().execute(
+            "INSERT INTO peer_assignments(node_id, hash) VALUES (?1, ?2)
+             ON CONFLICT(node_id, hash) DO UPDATE SET assigned_at = datetime('now')",
+            rusqlite::params![node_id, hash],
+        )?;
+        Ok(())
+    }
+
+    /// A random blob `node_id` committed to hold, if any.
+    pub fn random_assignment(&self, node_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock_safe();
+        let mut stmt = conn.prepare(
+            "SELECT hash FROM peer_assignments WHERE node_id = ?1 ORDER BY random() LIMIT 1",
+        )?;
+        let mut rows = stmt.query([node_id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get::<_, String>(0)?),
+            None => None,
+        })
+    }
+
+    /// Peers that hold at least one blob we can audit them on.
+    pub fn assigned_peers(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock_safe();
+        let mut stmt = conn.prepare("SELECT DISTINCT node_id FROM peer_assignments")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn is_onboarded(&self, node_id: &str) -> Result<bool> {
@@ -435,6 +521,20 @@ mod tests {
     const MAX_DEBT: u64 = 1 << 20;
 
     #[test]
+    fn assignments_are_per_peer_and_idempotent() {
+        let (l, _d) = ledger();
+        assert_eq!(l.random_assignment("a").unwrap(), None);
+        l.record_assignment("a", "h1").unwrap();
+        l.record_assignment("a", "h1").unwrap();
+        l.record_assignment("b", "h2").unwrap();
+        assert_eq!(l.random_assignment("a").unwrap().as_deref(), Some("h1"));
+        assert_eq!(l.random_assignment("b").unwrap().as_deref(), Some("h2"));
+        let mut peers = l.assigned_peers().unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["a", "b"]);
+    }
+
+    #[test]
     fn new_peer_starts_at_defaults() {
         let (l, _d) = ledger();
         let s = l.peer_snapshot("peer-a").unwrap();
@@ -513,6 +613,30 @@ mod tests {
         let s = l.record_audit_pass("a").unwrap();
         assert!(!s.throttled);
         assert_eq!(s.trust_score, before.trust_score + TRUST_PASS_DELTA as u64);
+    }
+
+    #[test]
+    fn inconclusive_audits_are_contained_then_escalate() {
+        let (l, _d) = ledger();
+        for i in 1..CONTAINMENT_LIMIT {
+            let (s, escalated) = l.record_audit_contained("a").unwrap();
+            assert!(!escalated);
+            assert!(!s.throttled);
+            assert_eq!(s.trust_score, TRUST_DEFAULT as u64);
+            assert_eq!(l.contained_count("a").unwrap(), i);
+        }
+        // A conclusive pass clears containment.
+        l.record_audit_pass("a").unwrap();
+        assert_eq!(l.contained_count("a").unwrap(), 0);
+
+        for _ in 1..CONTAINMENT_LIMIT {
+            l.record_audit_contained("a").unwrap();
+        }
+        let (s, escalated) = l.record_audit_contained("a").unwrap();
+        assert!(escalated);
+        assert!(s.throttled);
+        assert_eq!(s.audits_failed, 1);
+        assert_eq!(l.contained_count("a").unwrap(), 0);
     }
 
     #[test]

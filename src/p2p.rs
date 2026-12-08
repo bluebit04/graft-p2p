@@ -102,6 +102,8 @@ impl GraftRelayMode {
 pub const REPLICATION_FACTOR: usize = 2;
 /// Peers a fresh content announce is pushed to directly.
 const ANNOUNCE_FANOUT: usize = 64;
+/// Extra attempts an inconclusive audit gets before the peer is contained.
+const AUDIT_REVERIFY: u32 = 2;
 const ANNOUNCE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime configuration for a graft node.
@@ -2029,9 +2031,17 @@ impl Node {
         let priority = self.priority_audit.lock_safe().clone();
         let self_id = self.endpoint_id();
 
+        // Only peers that confirmed pinning something for us can be audited.
+        let assigned: HashSet<String> = self
+            .ledger
+            .assigned_peers()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let mut pool: Vec<(EndpointId, EndpointAddr)> = map
             .into_iter()
             .filter(|(id, _)| *id != self_id)
+            .filter(|(id, _)| assigned.contains(&id.to_string()))
             .filter(|(id, _)| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
             .collect();
 
@@ -2064,6 +2074,17 @@ impl Node {
         }
         let idx = (rand::random::<u32>() as usize) % candidates.len();
         Some(candidates.swap_remove(idx))
+    }
+
+    /// A blob `peer` confirmed it pinned for us; the only kind it may be audited on.
+    pub fn random_assigned_hash(&self, peer: EndpointId) -> Result<Option<Hash>> {
+        self.ledger
+            .random_assignment(&peer.to_string())?
+            .map(|h| {
+                h.parse()
+                    .map_err(|e| anyhow::anyhow!("parse assigned hash: {e}"))
+            })
+            .transpose()
     }
 
     /// Random pinned hash, if any.
@@ -2273,8 +2294,19 @@ impl Node {
 
         info!("auditing peer {peer_id} hash={hash} offset={offset} length={length}");
 
-        let (outcome, reason) =
-            audit::challenge_peer(self.endpoint(), peer, hash, &expected, offset).await;
+        // Inconclusive answers (unreadable, refused, garbled) are re-verified a couple of
+        // times before they are held against the peer; definitive ones are never retried.
+        let (mut outcome, mut reason) =
+            audit::challenge_peer(self.endpoint(), peer.clone(), hash, &expected, offset).await;
+        for attempt in 1..=AUDIT_REVERIFY {
+            if !outcome.is_inconclusive() {
+                break;
+            }
+            self.counters.inc("audit.reverify");
+            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            (outcome, reason) =
+                audit::challenge_peer(self.endpoint(), peer.clone(), hash, &expected, offset).await;
+        }
         let reason_str = reason.map(|r| r.as_str()).unwrap_or("none");
         self.counters.inc(format!("audit.{}", outcome.as_str()));
         sim_info!(
@@ -2289,12 +2321,8 @@ impl Node {
                 self.recent_timeout.lock_safe().remove(&peer_id);
                 self.ledger.record_audit_pass(&peer_id.to_string())?
             }
-            // Policy is refined in the containment step; every non-pass answer from a
-            // reachable peer is still a failure here.
-            AuditOutcome::Mismatch
-            | AuditOutcome::MissingBlob
-            | AuditOutcome::Unreadable
-            | AuditOutcome::Refused => {
+            // Definitive failures: the peer answered and the data was wrong or gone.
+            AuditOutcome::Mismatch | AuditOutcome::MissingBlob => {
                 let s = self.ledger.record_audit_mismatch(&peer_id.to_string())?;
                 sim_info!(
                     "sim_event audit_mismatch peer={peer_id} hash={hash} throttled=true trust={}",
@@ -2308,7 +2336,28 @@ impl Node {
                 }
                 s
             }
-            AuditOutcome::Offline | AuditOutcome::Indeterminate => {
+            // Still inconclusive after re-verification: contain the peer; repeated
+            // containment escalates to a failure.
+            AuditOutcome::Unreadable | AuditOutcome::Refused | AuditOutcome::Indeterminate => {
+                let (s, escalated) = self.ledger.record_audit_contained(&peer_id.to_string())?;
+                self.counters.inc("audit.contained");
+                sim_info!(
+                    "sim_event audit_contained peer={peer_id} hash={hash} escalated={escalated} throttled={}",
+                    s.throttled
+                );
+                if escalated {
+                    self.counters.inc("audit.contained_escalated");
+                    if let Err(err) = self.whisper_mismatch(peer_id, hash).await {
+                        warn!("whisper_mismatch failed: {err:#}");
+                    }
+                    if let Err(err) = self.heal_replicate(hash, peer_id).await {
+                        warn!("heal_replicate after escalation failed: {err:#}");
+                    }
+                }
+                s
+            }
+            // An unreachable peer says nothing about the data it holds.
+            AuditOutcome::Offline => {
                 let s = self.ledger.record_audit_timeout(&peer_id.to_string())?;
                 self.recent_timeout.lock_safe().insert(peer_id);
                 sim_info!(
@@ -2432,6 +2481,7 @@ impl Node {
             .await;
             match reply {
                 Ok(ComputeReply { ok: true, .. }) => {
+                    self.ledger.record_assignment(&peer_str, &hash.to_hex())?;
                     sim_info!("sim_event heal_pull ok peer={peer_str} hash={hash}");
                     return Ok(());
                 }
@@ -2658,6 +2708,10 @@ impl Node {
             .await;
             match reply {
                 Ok(ComputeReply { ok: true, .. }) => {
+                    for h in hashes {
+                        self.ledger
+                            .record_assignment(&peer_str, &Hash::from_bytes(*h).to_hex())?;
+                    }
                     holders.insert(peer_str);
                 }
                 Ok(ComputeReply {
@@ -2974,7 +3028,9 @@ async fn run_onboard_peer(
     )
     .await;
     match reply {
-        Ok(ComputeReply { ok: true, .. }) => {}
+        Ok(ComputeReply { ok: true, .. }) => {
+            ledger.record_assignment(&peer_str, &hash.to_hex())?;
+        }
         Ok(ComputeReply {
             ok: false, error, ..
         }) => {

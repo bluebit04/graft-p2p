@@ -106,6 +106,14 @@ impl AuditOutcome {
         }
     }
 
+    /// The peer neither proved nor failed to hold the data; worth asking again.
+    pub fn is_inconclusive(self) -> bool {
+        matches!(
+            self,
+            AuditOutcome::Unreadable | AuditOutcome::Refused | AuditOutcome::Indeterminate
+        )
+    }
+
     pub fn is_pass(self) -> bool {
         self == AuditOutcome::Pass
     }
@@ -361,6 +369,17 @@ mod tests {
 
     fn resp(ok: bool, digest: [u8; 32], reason: AuditReason) -> AuditResponse {
         AuditResponse { ok, digest, reason }
+    }
+
+    #[test]
+    fn only_unproven_answers_are_worth_reverifying() {
+        use AuditOutcome::*;
+        for o in [Unreadable, Refused, Indeterminate] {
+            assert!(o.is_inconclusive(), "{o:?}");
+        }
+        for o in [Pass, Mismatch, MissingBlob, Offline] {
+            assert!(!o.is_inconclusive(), "{o:?}");
+        }
     }
 
     #[test]

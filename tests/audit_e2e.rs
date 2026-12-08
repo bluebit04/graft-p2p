@@ -80,3 +80,23 @@ async fn altered_data_is_a_mismatch() {
     assert_eq!(res.reason.as_deref(), Some("ok"));
     assert_eq!(a.status().unwrap().counters.get("audit.mismatch"), Some(&1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_peers_that_pinned_for_us_are_audit_targets() {
+    let (a, b, _root) = pair("assigned").await;
+    let hash = a.import_bytes(payload(5)).await.unwrap();
+
+    // B is connected but was never asked to hold anything: it must not be audited.
+    assert!(a.random_audit_peer().is_none());
+    assert!(a.random_assigned_hash(b.local_addr().id).unwrap().is_none());
+
+    a.replicate_hashes(&[*hash.as_bytes()], &a.endpoint_id().to_string())
+        .await
+        .unwrap();
+
+    let target = a.random_audit_peer().expect("B pinned a blob for A");
+    assert_eq!(target.id, b.local_addr().id);
+    assert_eq!(a.random_assigned_hash(target.id).unwrap(), Some(hash));
+    let res = a.audit_peer(target, hash).await.unwrap();
+    assert!(res.passed, "{res:?}");
+}

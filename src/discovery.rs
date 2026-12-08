@@ -277,11 +277,11 @@ async fn do_pex(node: &Node, target_peers: usize) -> Result<()> {
 
 async fn do_audit(node: &Node) -> Result<()> {
     let Some(peer) = node.random_audit_peer() else {
-        sim_info!("sim_event audit skip reason=no_unthrottled_peers");
+        sim_info!("sim_event audit skip reason=no_auditable_peers");
         return Ok(());
     };
-    let Some(hash) = node.random_pin_hash()? else {
-        sim_info!("sim_event audit skip reason=no_pins");
+    let Some(hash) = node.random_assigned_hash(peer.id)? else {
+        sim_info!("sim_event audit skip reason=no_assignments");
         return Ok(());
     };
     let _result = node.audit_peer(peer, hash).await?;
