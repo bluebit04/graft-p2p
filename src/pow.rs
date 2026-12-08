@@ -375,11 +375,20 @@ pub async fn write_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<(
 }
 
 pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut RecvStream) -> Result<T> {
+    read_msg_max(recv, 64 * 1024).await
+}
+
+/// Like [`read_msg`] with a caller-chosen size cap (for protocols that carry
+/// signed capsules, which grow with video length).
+pub async fn read_msg_max<T: for<'de> Deserialize<'de>>(
+    recv: &mut RecvStream,
+    max_len: usize,
+) -> Result<T> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 64 * 1024 {
-        bail!("id message too large: {len}");
+    if len > max_len {
+        bail!("message too large: {len} > {max_len}");
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;

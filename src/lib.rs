@@ -4,8 +4,10 @@
 pub mod audit;
 pub mod comments;
 pub mod compute;
+pub mod escrow;
 pub mod gateway;
 pub mod gateway_ui;
+pub mod lease;
 pub mod manifest;
 pub mod moderation;
 pub mod p2p;

@@ -36,6 +36,7 @@ use crate::{
     audit::{self, AuditProtocol, AUDIT_ALPN},
     comments::{CommentStore, CommentsProtocol, COMMENTS_ALPN},
     compute::{self, ComputeMsg, ComputeProtocol, ComputeReply, COMPUTE_ALPN},
+    lease::{self, HolderDirectory, LeaseProtocol, LEASE_ALPN},
     moderation::{self, SharedFlags},
     pex::{self, PexProtocol, PEX_ALPN},
     pow::{self, IdentityProtocol, PowConfig, ID_ALPN},
@@ -408,6 +409,12 @@ pub struct Node {
     unpinned: Arc<Mutex<HashSet<String>>>,
     /// When true, refuse outbound blob GETs (tray Pause Seeding).
     seeding_paused: Arc<AtomicBool>,
+    /// In-memory content keys keyed by video id, valid until the lease expiry
+    /// (ms since epoch). Never persisted.
+    key_cache: Arc<Mutex<HashMap<String, ([u8; 32], u64)>>>,
+    /// Serializes lease acquisition so a burst of segment requests asks the
+    /// holders once.
+    key_fetch: tokio::sync::Mutex<()>,
 }
 
 impl Node {
@@ -523,7 +530,9 @@ impl Node {
             flags.clone(),
             config.max_debt_bytes,
             content_announces.clone(),
+            *local_id.as_bytes(),
         );
+        let lease_proto = LeaseProtocol::new(endpoint.secret_key().clone(), vanguard.clone());
         let comments_proto = CommentsProtocol::new(comments.clone(), ledger.clone(), pow.clone());
         let pex = PexProtocol::new(
             ledger.clone(),
@@ -542,6 +551,7 @@ impl Node {
             .accept(ID_ALPN, identity)
             .accept(WHISPER_ALPN, whisper)
             .accept(PEX_ALPN, pex)
+            .accept(LEASE_ALPN, lease_proto)
             .accept(COMMENTS_ALPN, comments_proto);
         if accept_relay {
             let relay_proto = RelayProtocol::new(
@@ -597,6 +607,8 @@ impl Node {
             content_announces,
             unpinned: Arc::new(Mutex::new(HashSet::new())),
             seeding_paused,
+            key_cache: Arc::new(Mutex::new(HashMap::new())),
+            key_fetch: tokio::sync::Mutex::new(()),
         };
 
         // Background work-first onboarding worker.
@@ -1131,9 +1143,7 @@ impl Node {
         video_id: &str,
         segment_name: &str,
     ) -> Result<(Bytes, &'static str)> {
-        use crate::manifest::{
-            decrypt_segment, parse_hash_hex, segment_nonce, verify_capsule, KeyCapsule,
-        };
+        use crate::manifest::{decrypt_segment, parse_hash_hex, segment_nonce};
         if !self.playback_allowed(video_id) {
             bail!("playback paused or revoked");
         }
@@ -1155,16 +1165,8 @@ impl Node {
             return Ok((bytes, "video/mp2t"));
         }
 
-        let capsule_hex = manifest
-            .key_capsule_hash
-            .as_deref()
-            .context("missing key capsule")?;
-        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
-        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
-        let capsule: KeyCapsule =
-            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
-        verify_capsule(&capsule)?;
-        let key = manifest.lease_key.context("lease_key missing")?;
+        let capsule = self.load_capsule(&manifest).await?;
+        let key = self.content_key(&capsule).await?;
         let hash = Hash::from_bytes(parse_hash_hex(&seg.hash)?);
         let cipher = self.get_or_fetch_blob(hash).await?;
         let nonce = if idx < capsule.segment_nonces.len() {
@@ -1207,9 +1209,7 @@ impl Node {
     }
 
     pub async fn serve_thumbnail(&self, video_id: &str) -> Result<(Bytes, &'static str)> {
-        use crate::manifest::{
-            decrypt_segment, parse_hash_hex, segment_nonce, verify_capsule, KeyCapsule,
-        };
+        use crate::manifest::{decrypt_segment, parse_hash_hex, segment_nonce};
         if !self.playback_allowed(video_id) {
             bail!("playback paused or revoked");
         }
@@ -1226,16 +1226,8 @@ impl Node {
         if !manifest.encrypted {
             return Ok((bytes, "image/jpeg"));
         }
-        let key = manifest.lease_key.context("lease_key missing")?;
-        let capsule_hex = manifest
-            .key_capsule_hash
-            .as_deref()
-            .context("missing key capsule")?;
-        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
-        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
-        let capsule: KeyCapsule =
-            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
-        verify_capsule(&capsule)?;
+        let capsule = self.load_capsule(&manifest).await?;
+        let key = self.content_key(&capsule).await?;
         let idx = manifest.segments.len();
         let nonce = if idx < capsule.segment_nonces.len() {
             capsule.segment_nonces[idx]
@@ -1778,6 +1770,64 @@ impl Node {
         true
     }
 
+    /// Fetch, verify and bind-check the key capsule named by `manifest`.
+    async fn load_capsule(&self, manifest: &crate::manifest::HlsManifest) -> Result<crate::manifest::KeyCapsule> {
+        use crate::manifest::{parse_hash_hex, verify_capsule, KeyCapsule};
+        let capsule_hex = manifest
+            .key_capsule_hash
+            .as_deref()
+            .context("missing key capsule")?;
+        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
+        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
+        let capsule: KeyCapsule =
+            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
+        verify_capsule(&capsule)?;
+        if capsule.video_id != manifest.video_id {
+            bail!("capsule belongs to a different video");
+        }
+        let creator_hex: String = capsule
+            .creator_pubkey
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !manifest.creator_pubkey.is_empty() && manifest.creator_pubkey != creator_hex {
+            bail!("manifest creator does not match capsule creator");
+        }
+        Ok(capsule)
+    }
+
+    /// Content key for `capsule`: from the in-memory lease cache while the
+    /// lease is valid, otherwise reconstructed from escrow holders' shares.
+    async fn content_key(&self, capsule: &crate::manifest::KeyCapsule) -> Result<[u8; 32]> {
+        let cached = |this: &Self| {
+            let now = crate::manifest::now_ms();
+            this.key_cache
+                .lock()
+                .expect("key cache")
+                .get(&capsule.video_id)
+                .filter(|(_, exp)| *exp > now)
+                .map(|(k, _)| *k)
+        };
+        if let Some(key) = cached(self) {
+            return Ok(key);
+        }
+        let _guard = self.key_fetch.lock().await;
+        if let Some(key) = cached(self) {
+            return Ok(key);
+        }
+        let directory = Arc::new(PeerDirectory {
+            peer_addrs: self.peer_addrs.clone(),
+            tickets: self.vanguard_tickets.clone(),
+        });
+        let (key, exp) =
+            lease::acquire_content_key(self.endpoint(), &self.vanguard, directory, capsule).await?;
+        let mut cache = self.key_cache.lock().expect("key cache");
+        let now = crate::manifest::now_ms();
+        cache.retain(|_, (_, e)| *e > now);
+        cache.insert(capsule.video_id.clone(), (key, exp));
+        Ok(key)
+    }
+
     pub fn heal_allowed_for_hash(&self, hash: &[u8; 32]) -> bool {
         let vg = self.vanguard.lock().expect("vg");
         if let Some(vid) = vg.video_for_hash(hash) {
@@ -1786,48 +1836,125 @@ impl Node {
         true
     }
 
-    /// Escrow Shamir shares to known vanguard peers via whisper.
+    /// Choose escrow holders for a new video: known vanguard peers (and this
+    /// node, if it is a vanguard), threshold `max(configured, 3)`.
+    ///
+    /// With fewer holders than the threshold the node degrades honestly: it
+    /// includes itself and requires *all* holders, so the key is never
+    /// reachable without cooperation — but a lone node can still play its own
+    /// video.
+    fn plan_escrow(&self) -> EscrowPlan {
+        let me = self.endpoint_id();
+        let mut holders: Vec<EndpointAddr> = Vec::new();
+        for addr in self.vanguard_tickets.lock().expect("vg tickets").iter() {
+            if addr.id != me && !holders.iter().any(|h| h.id == addr.id) {
+                holders.push(addr.clone());
+            }
+        }
+        holders.truncate(vanguard::MAX_HOLDERS);
+        let want_threshold = self
+            .vanguard
+            .lock()
+            .expect("vg")
+            .threshold
+            .max(DEFAULT_THRESHOLD);
+        if self.is_vanguard && holders.len() < vanguard::MAX_HOLDERS {
+            holders.push(EndpointAddr::new(me));
+        }
+        if holders.len() >= want_threshold {
+            let threshold = want_threshold;
+            return EscrowPlan { holders, threshold };
+        }
+        if !holders.iter().any(|h| h.id == me) {
+            holders.push(EndpointAddr::new(me));
+        }
+        warn!(
+            "only {} escrow holder(s) available (< threshold {want_threshold}); \
+             requiring all of them for playback",
+            holders.len()
+        );
+        let threshold = holders.len();
+        EscrowPlan { holders, threshold }
+    }
+
+    /// Deliver each holder its share (ours is stored locally). Fails unless at
+    /// least `threshold` holders confirm receipt, since the video would
+    /// otherwise be unplayable.
     pub async fn escrow_shares(
         &self,
-        video_id: &str,
-        shares: Vec<vanguard::ShamirShare>,
+        capsule: &crate::manifest::KeyCapsule,
+        shares: Vec<crate::escrow::EscrowShare>,
         ciphertext_hashes: Vec<[u8; 32]>,
     ) -> Result<()> {
         let secret = self.endpoint().secret_key();
-        let vanguards: Vec<EndpointAddr> = self
-            .vanguard_tickets
-            .lock()
-            .expect("vg tickets")
-            .clone();
-        // Also try public peers if we don't have enough dedicated tickets.
-        let mut targets = vanguards;
-        if targets.len() < shares.len() {
-            let addrs = self.peer_addrs.lock().expect("peer_addrs").clone();
-            for (_id, addr) in addrs {
-                if targets.iter().any(|t| t.id == addr.id) {
-                    continue;
-                }
-                targets.push(addr);
-                if targets.len() >= shares.len() {
-                    break;
-                }
+        let me = self.endpoint_id();
+        let mut delivered = 0usize;
+        for (share, holder_id) in shares.into_iter().zip(capsule.holders.iter()) {
+            if holder_id == me.as_bytes() {
+                self.vanguard.lock().expect("vg").store_share(
+                    capsule.video_id.clone(),
+                    share,
+                    capsule.clone(),
+                );
+                delivered += 1;
+                continue;
             }
-        }
-        for (share, peer) in shares.into_iter().zip(targets.into_iter()) {
+            let Some(addr) = self.holder_addr(holder_id) else {
+                warn!("no address for escrow holder {}", hex_prefix(holder_id));
+                continue;
+            };
             let msg = whisper::make_share_escrow(
                 secret,
-                video_id.to_string(),
+                capsule.clone(),
                 share,
                 ciphertext_hashes.clone(),
             );
-            if let Err(err) =
-                whisper::send_envelope(self.endpoint(), peer.clone(), whisper::WhisperEnvelope::ShareEscrow(msg))
-                    .await
-            {
-                warn!("share escrow to {} failed: {err:#}", peer.id);
+            let mut sent = false;
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+                }
+                match whisper::send_envelope(
+                    self.endpoint(),
+                    addr.clone(),
+                    whisper::WhisperEnvelope::ShareEscrow(msg.clone()),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(err) => warn!(
+                        "share escrow to {} failed (attempt {}): {err:#}",
+                        addr.id,
+                        attempt + 1
+                    ),
+                }
+            }
+            if sent {
+                delivered += 1;
             }
         }
+        let threshold = capsule.threshold();
+        if delivered < threshold {
+            bail!(
+                "escrow reached only {delivered} of the {threshold} holders needed; \
+                 video {} would be unplayable",
+                capsule.video_id
+            );
+        }
         Ok(())
+    }
+
+    /// Address for a holder id: a known peer, a known vanguard, or the bare id
+    /// (resolved through discovery).
+    fn holder_addr(&self, holder: &[u8; 32]) -> Option<EndpointAddr> {
+        PeerDirectory {
+            peer_addrs: self.peer_addrs.clone(),
+            tickets: self.vanguard_tickets.clone(),
+        }
+        .addr_of(holder)
     }
 
     pub async fn fanout_moderation(&self, receipt: whisper::ModerationReceipt) -> Result<()> {
@@ -2458,24 +2585,15 @@ impl Node {
         let raw_hash = self.import_bytes(data).await?;
         info!("transcoding {raw_hash} (encrypted)");
         let secret = self.endpoint().secret_key().clone();
-        let n_vg = self
-            .vanguard_tickets
-            .lock()
-            .expect("vg tickets")
-            .len()
-            .max(5);
-        let threshold = self
-            .vanguard
-            .lock()
-            .expect("vg")
-            .threshold
-            .max(DEFAULT_THRESHOLD);
+        let plan = self.plan_escrow();
+        let holder_ids: Vec<[u8; 32]> = plan.holders.iter().map(|h| *h.id.as_bytes()).collect();
+        let threshold = plan.threshold;
         let local = compute::transcode_local_encrypted(
             &self.storage,
             &self.work_dir,
             raw_hash,
             &secret,
-            n_vg,
+            &holder_ids,
             threshold,
             meta.clone(),
         )
@@ -2485,7 +2603,7 @@ impl Node {
             // Heavy job on a node with no NVENC/VAAPI: offload, never run software.
             Err(err) if err.downcast_ref::<compute::HeavyNeedsHw>().is_some() => {
                 info!("{err:#}; offloading to a compute peer");
-                self.transcode_via_peer(raw_hash, &secret, n_vg, threshold, meta, err)
+                self.transcode_via_peer(raw_hash, &secret, &holder_ids, threshold, meta, err)
                     .await?
             }
             Err(err) => return Err(err),
@@ -2500,9 +2618,13 @@ impl Node {
         if self.bad_uploader {
             self.flags.lock().expect("flags").mark_bad(&enc.video_id);
         }
-        let _ = self
-            .escrow_shares(&enc.video_id, enc.shares.clone(), hashes.clone())
-            .await;
+        let capsule = enc
+            .capsule
+            .as_ref()
+            .context("encrypted publish produced no capsule")?;
+        self.escrow_shares(capsule, enc.shares.clone(), hashes.clone())
+            .await
+            .context("escrow key shares")?;
 
         let mut all_hashes = hashes;
         all_hashes.push(enc.manifest_hash);
@@ -2722,7 +2844,7 @@ impl Node {
         &self,
         raw_hash: Hash,
         secret: &SecretKey,
-        n_vanguards: usize,
+        holders: &[[u8; 32]],
         threshold: usize,
         meta: compute::PublishMeta,
         local_err: anyhow::Error,
@@ -2770,7 +2892,7 @@ impl Node {
                         raw_hash,
                         remote,
                         secret,
-                        n_vanguards,
+                        holders,
                         threshold,
                         meta,
                     )
@@ -3261,4 +3383,39 @@ pub fn parse_peer_addr(s: &str) -> Result<EndpointAddr> {
         .parse()
         .with_context(|| format!("parse socket addr from {addr_part}"))?;
     Ok(EndpointAddr::from_parts(id, [TransportAddr::Ip(sock)]))
+}
+
+/// Chosen escrow holders and the reconstruction threshold.
+struct EscrowPlan {
+    holders: Vec<EndpointAddr>,
+    threshold: usize,
+}
+
+fn hex_prefix(id: &[u8; 32]) -> String {
+    id[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Resolves escrow holder ids to dialable addresses from the peer book.
+struct PeerDirectory {
+    peer_addrs: Arc<Mutex<HashMap<EndpointId, EndpointAddr>>>,
+    tickets: Arc<Mutex<Vec<EndpointAddr>>>,
+}
+
+impl HolderDirectory for PeerDirectory {
+    fn addr_of(&self, holder: &[u8; 32]) -> Option<EndpointAddr> {
+        let id = EndpointId::from_bytes(holder).ok()?;
+        if let Some(addr) = self.peer_addrs.lock().expect("peer_addrs").get(&id) {
+            return Some(addr.clone());
+        }
+        if let Some(addr) = self
+            .tickets
+            .lock()
+            .expect("vg tickets")
+            .iter()
+            .find(|a| a.id == id)
+        {
+            return Some(addr.clone());
+        }
+        Some(EndpointAddr::new(id))
+    }
 }

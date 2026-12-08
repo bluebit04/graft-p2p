@@ -19,13 +19,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
+    escrow::{self, EscrowShare},
     manifest::{
-        self, encrypt_segment, random_nonce_seed, random_video_key, segment_nonce, sign_capsule,
-        escrow_commitment, ContentKind, KeyCapsule, CIPHER_XCHACHA,
+        self, encrypt_segment, random_nonce_seed, segment_nonce, sign_capsule, ContentKind,
+        KeyCapsule, CIPHER_XCHACHA,
     },
     reciprocity::ReciprocityLedger,
     storage::BlobStorage,
-    vanguard::{split_secret, ShamirShare, DEFAULT_THRESHOLD, DEFAULT_VANGUARD_N},
 };
 use iroh::SecretKey;
 
@@ -73,16 +73,19 @@ pub struct PublishMeta {
     pub tags: Vec<String>,
 }
 
-/// Result of encrypted HLS import (shares for Vanguard escrow).
+/// Result of encrypted HLS import. The content key is not part of the result:
+/// once sealed, only the escrow `shares` (one per capsule holder) remain.
 #[derive(Debug, Clone)]
 pub struct EncryptedHlsResult {
     pub manifest_hash: [u8; 32],
     pub segments: Vec<SegmentInfo>,
     pub total_bytes: u64,
     pub video_id: String,
-    pub video_key: [u8; 32],
     pub capsule_hash: [u8; 32],
-    pub shares: Vec<ShamirShare>,
+    /// Signed capsule (also stored as a blob at `capsule_hash`).
+    pub capsule: Option<KeyCapsule>,
+    /// `shares[i]` belongs to `capsule.holders[i]`.
+    pub shares: Vec<EscrowShare>,
     pub title: String,
     pub thumbnail_hash: Option<String>,
     pub duration_secs: f64,
@@ -266,7 +269,7 @@ pub async fn transcode_local_encrypted(
     work_dir: &Path,
     video_hash: Hash,
     creator: &SecretKey,
-    n_vanguards: usize,
+    holders: &[[u8; 32]],
     threshold: usize,
     meta: PublishMeta,
 ) -> Result<EncryptedHlsResult> {
@@ -281,7 +284,7 @@ pub async fn transcode_local_encrypted(
         &input,
         Some(EncryptOpts {
             creator,
-            n_vanguards,
+            holders,
             threshold,
         }),
         meta,
@@ -395,7 +398,7 @@ pub async fn seal_remote_transcode(
     video_hash: Hash,
     remote: RemoteTranscodeOutput,
     creator: &SecretKey,
-    n_vanguards: usize,
+    holders: &[[u8; 32]],
     threshold: usize,
     meta: PublishMeta,
 ) -> Result<EncryptedHlsResult> {
@@ -414,7 +417,7 @@ pub async fn seal_remote_transcode(
             remote.thumbnail_plain.clone(),
             Some(EncryptOpts {
                 creator,
-                n_vanguards,
+                holders,
                 threshold,
             }),
             meta,
@@ -428,7 +431,8 @@ pub async fn seal_remote_transcode(
 
 struct EncryptOpts<'a> {
     creator: &'a SecretKey,
-    n_vanguards: usize,
+    /// Escrow holders; share `i` goes to `holders[i - 1]`.
+    holders: &'a [[u8; 32]],
     threshold: usize,
 }
 
@@ -932,9 +936,29 @@ async fn seal_hls_job_dir(
         .collect();
     entries.sort();
 
-    let video_key = random_video_key();
+    // The content key only ever exists as a Feldman-dealt secret; it lives in
+    // this function's stack frame until the shares are produced and then drops.
+    let dealing = match &encrypt {
+        Some(opts) => {
+            if opts.holders.is_empty() {
+                bail!("encrypted publish needs at least one escrow holder");
+            }
+            let t = opts.threshold.clamp(1, opts.holders.len());
+            Some(escrow::deal(opts.holders.len(), t)?)
+        }
+        None => None,
+    };
+    let video_key: [u8; 32] = match &dealing {
+        Some(d) => d.content_key,
+        None => rand::random(),
+    };
     let nonce_seed = random_nonce_seed();
-    let video_id = manifest::video_id_from_key(&video_key);
+    let video_id = match (&dealing, &encrypt) {
+        (Some(d), Some(o)) => {
+            manifest::video_id_for_escrow(o.creator.public().as_bytes(), &d.commitments)
+        }
+        _ => manifest::video_id_from_key(&video_key),
+    };
     let mut segment_nonces = Vec::new();
     let do_encrypt = encrypt.is_some();
 
@@ -985,17 +1009,9 @@ async fn seal_hls_job_dir(
         })
         .unwrap_or_default();
 
-    let (shares, capsule_hash, escrow) = if let Some(opts) = &encrypt {
-        let n = opts.n_vanguards.max(1);
-        let t = opts.threshold.clamp(1, n).max(1);
-        let _ = (DEFAULT_VANGUARD_N, DEFAULT_THRESHOLD);
-        let shares = split_secret(&video_key, n, t)?;
-        let share_blobs: Vec<Vec<u8>> = shares
-            .iter()
-            .map(|s| postcard::to_allocvec(s).unwrap_or_default())
-            .collect();
-        let refs: Vec<&[u8]> = share_blobs.iter().map(|b| b.as_slice()).collect();
-        let escrow = escrow_commitment(&refs);
+    let (shares, capsule_hash, capsule_hex, capsule_out) = if let (Some(opts), Some(dealing)) =
+        (&encrypt, dealing)
+    {
         let capsule = sign_capsule(
             opts.creator,
             KeyCapsule {
@@ -1005,16 +1021,22 @@ async fn seal_hls_job_dir(
                 cipher: CIPHER_XCHACHA.into(),
                 nonce_seed,
                 segment_nonces: segment_nonces.clone(),
-                escrow_commitment: escrow,
+                escrow_commitments: dealing.commitments.clone(),
+                holders: opts.holders.to_vec(),
                 creator_sig: Vec::new(),
             },
         );
         let capsule_bytes = serde_json::to_vec(&capsule).context("serialize capsule")?;
         total_bytes = total_bytes.saturating_add(capsule_bytes.len() as u64);
         let capsule_hash = storage.import_bytes(&capsule_bytes).await?;
-        (shares, *capsule_hash.as_bytes(), Some(capsule_hash.to_hex()))
+        (
+            dealing.shares,
+            *capsule_hash.as_bytes(),
+            Some(capsule_hash.to_hex()),
+            Some(capsule),
+        )
     } else {
-        (Vec::new(), [0u8; 32], None)
+        (Vec::new(), [0u8; 32], None, None)
     };
 
     // Optional poster frame (first frame), encrypted like a segment when encrypting.
@@ -1059,7 +1081,7 @@ async fn seal_hls_job_dir(
             })
             .collect(),
         video_id: video_id.clone(),
-        key_capsule_hash: escrow,
+        key_capsule_hash: capsule_hex,
         encrypted: do_encrypt,
         kind: ContentKind::VideoHls,
         title: title.clone(),
@@ -1069,7 +1091,6 @@ async fn seal_hls_job_dir(
         duration_secs: Some(duration_secs),
         created_at_ms: manifest::now_ms(),
         creator_pubkey,
-        lease_key: do_encrypt.then_some(video_key),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).context("serialize manifest")?;
     total_bytes = total_bytes.saturating_add(manifest_bytes.len() as u64);
@@ -1079,8 +1100,8 @@ async fn seal_hls_job_dir(
         segments,
         total_bytes,
         video_id,
-        video_key,
         capsule_hash,
+        capsule: capsule_out,
         shares,
         title,
         thumbnail_hash,
@@ -1357,13 +1378,13 @@ mod tests {
         let key = SecretKey::generate();
 
         let light_hash = storage.import_bytes(&std::fs::read(&light).unwrap()).await.unwrap();
-        let enc = transcode_local_encrypted(&storage, &work, light_hash, &key, 3, 2, PublishMeta::default())
+        let enc = transcode_local_encrypted(&storage, &work, light_hash, &key, &[[1u8; 32], [2u8; 32], [3u8; 32]], 2, PublishMeta::default())
             .await
             .expect("light publish");
         assert!(!enc.segments.is_empty());
 
         let heavy_hash = storage.import_bytes(&std::fs::read(&heavy).unwrap()).await.unwrap();
-        let res = transcode_local_encrypted(&storage, &work, heavy_hash, &key, 3, 2, PublishMeta::default()).await;
+        let res = transcode_local_encrypted(&storage, &work, heavy_hash, &key, &[[1u8; 32], [2u8; 32], [3u8; 32]], 2, PublishMeta::default()).await;
         match detect_video_encoder().await {
             None => {
                 let err = res.expect_err("heavy must be refused without HW");

@@ -1,4 +1,8 @@
-//! Encrypted video manifests, key capsules, and playback leases.
+//! Encrypted video manifests and creator-signed key capsules.
+//!
+//! Nothing in this module (or anything it serializes) holds content-key
+//! material. Keys are only ever reconstructed on the viewer from escrow shares;
+//! see [`crate::escrow`] and [`crate::lease`].
 
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{
@@ -44,9 +48,6 @@ pub struct HlsManifest {
     pub created_at_ms: u64,
     #[serde(default)]
     pub creator_pubkey: String,
-    /// Local gateway decrypt key (sim / lease stand-in). Only after pause/revoke check.
-    #[serde(default)]
-    pub lease_key: Option<[u8; 32]>,
 }
 
 fn default_video_kind() -> ContentKind {
@@ -64,6 +65,11 @@ pub struct ManifestSegment {
 }
 
 /// Creator-signed key capsule bound to a video.
+///
+/// The capsule never contains key material. It carries the public Feldman
+/// commitments needed to verify escrow shares, and names the escrow holders:
+/// share `i` (1-based) is held by `holders[i - 1]`, so a viewer knows exactly
+/// whom to ask and whose signatures to accept.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyCapsule {
     pub video_id: String,
@@ -73,33 +79,41 @@ pub struct KeyCapsule {
     pub nonce_seed: [u8; 24],
     /// Per-segment 24-byte nonces (XChaCha).
     pub segment_nonces: Vec<[u8; 24]>,
-    /// BLAKE3 commitment over concatenated Shamir share commitments.
-    pub escrow_commitment: [u8; 32],
+    /// Feldman commitments `[G, C_0, .., C_{t-1}]` (see [`crate::escrow`]).
+    pub escrow_commitments: Vec<[u8; 32]>,
+    /// Endpoint ids of the escrow holders, in share-index order.
+    pub holders: Vec<[u8; 32]>,
     pub creator_sig: Vec<u8>,
 }
 
-/// Short-lived Vanguard-cosigned playback lease carrying the reconstructed key.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlaybackLease {
-    pub video_id: String,
-    pub seq: u64,
-    pub exp_ms: u64,
-    pub key: [u8; 32],
-    pub signer_ids: Vec<[u8; 32]>,
-    pub sigs: Vec<Vec<u8>>,
+impl KeyCapsule {
+    /// Number of shares needed to reconstruct the content key.
+    pub fn threshold(&self) -> usize {
+        crate::escrow::threshold_of(&self.escrow_commitments)
+    }
 }
 
 fn capsule_sign_payload(c: &KeyCapsule) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    let mut h = blake3::Hasher::new_derive_key("graft 2026 key capsule v2");
+    h.update(&(c.video_id.len() as u64).to_le_bytes());
     h.update(c.video_id.as_bytes());
     h.update(&c.creator_pubkey);
     h.update(&c.seq.to_le_bytes());
+    h.update(&(c.cipher.len() as u64).to_le_bytes());
     h.update(c.cipher.as_bytes());
     h.update(&c.nonce_seed);
+    h.update(&(c.segment_nonces.len() as u64).to_le_bytes());
     for n in &c.segment_nonces {
         h.update(n);
     }
-    h.update(&c.escrow_commitment);
+    h.update(&(c.escrow_commitments.len() as u64).to_le_bytes());
+    for e in &c.escrow_commitments {
+        h.update(e);
+    }
+    h.update(&(c.holders.len() as u64).to_le_bytes());
+    for holder in &c.holders {
+        h.update(holder);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -113,6 +127,17 @@ pub fn verify_capsule(capsule: &KeyCapsule) -> Result<()> {
     if capsule.creator_sig.len() != 64 {
         bail!("capsule sig length");
     }
+    let t = capsule.threshold();
+    if t == 0 || capsule.holders.len() < t || capsule.holders.len() > crate::escrow::MAX_SHARES {
+        bail!(
+            "capsule escrow shape invalid (threshold {t}, holders {})",
+            capsule.holders.len()
+        );
+    }
+    if capsule.video_id != video_id_for_escrow(&capsule.creator_pubkey, &capsule.escrow_commitments)
+    {
+        bail!("capsule video id is not bound to its creator and escrow commitments");
+    }
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&capsule.creator_sig);
     let pk = PublicKey::from_bytes(&capsule.creator_pubkey)
@@ -120,46 +145,6 @@ pub fn verify_capsule(capsule: &KeyCapsule) -> Result<()> {
     let payload = capsule_sign_payload(capsule);
     pk.verify(&payload, &Signature::from_bytes(&sig_arr))
         .map_err(|_| anyhow::anyhow!("capsule signature invalid"))?;
-    Ok(())
-}
-
-fn lease_sign_payload(lease: &PlaybackLease) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(lease.video_id.as_bytes());
-    h.update(&lease.seq.to_le_bytes());
-    h.update(&lease.exp_ms.to_le_bytes());
-    h.update(&lease.key);
-    for id in &lease.signer_ids {
-        h.update(id);
-    }
-    *h.finalize().as_bytes()
-}
-
-pub fn sign_lease_part(secret: &SecretKey, lease: &PlaybackLease) -> Vec<u8> {
-    secret.sign(&lease_sign_payload(lease)).to_bytes().to_vec()
-}
-
-pub fn verify_lease(lease: &PlaybackLease, threshold: usize, now_ms: u64) -> Result<()> {
-    if lease.exp_ms < now_ms {
-        bail!("lease expired");
-    }
-    if lease.signer_ids.len() != lease.sigs.len() {
-        bail!("lease signer/sig mismatch");
-    }
-    if lease.signer_ids.len() < threshold {
-        bail!("lease below quorum threshold");
-    }
-    let payload = lease_sign_payload(lease);
-    for (id, sig_bytes) in lease.signer_ids.iter().zip(lease.sigs.iter()) {
-        if sig_bytes.len() != 64 {
-            bail!("lease sig length");
-        }
-        let mut sig_arr = [0u8; 64];
-        sig_arr.copy_from_slice(sig_bytes);
-        let pk = PublicKey::from_bytes(id).map_err(|e| anyhow::anyhow!("bad signer: {e}"))?;
-        pk.verify(&payload, &Signature::from_bytes(&sig_arr))
-            .map_err(|_| anyhow::anyhow!("lease signature invalid"))?;
-    }
     Ok(())
 }
 
@@ -190,17 +175,25 @@ pub fn decrypt_segment(key: &[u8; 32], nonce: &[u8; 24], ciphertext: &[u8]) -> R
         .map_err(|e| anyhow::anyhow!("decrypt: {e}"))
 }
 
-pub fn random_video_key() -> [u8; 32] {
-    rand::random()
-}
-
 pub fn random_nonce_seed() -> [u8; 24] {
     rand::random()
 }
 
+/// Identifier for an unencrypted video: a hash of a random per-video value.
 pub fn video_id_from_key(key: &[u8; 32]) -> String {
     let h = blake3::hash(key);
     hex::encode(&h.as_bytes()[..16])
+}
+
+/// Identifier for an encrypted video, derived from the creator and the first
+/// Feldman commitment (`s * G`). Anyone can recompute it from the capsule, so
+/// a holder cannot be tricked into filing another creator's capsule under a
+/// video id that is not theirs.
+pub fn video_id_for_escrow(creator_pubkey: &[u8; 32], commitments: &[[u8; 32]]) -> String {
+    let mut h = blake3::Hasher::new_derive_key("graft 2026 video id v2");
+    h.update(creator_pubkey);
+    h.update(commitments.get(1).map(|c| &c[..]).unwrap_or(&[]));
+    hex::encode(&h.finalize().as_bytes()[..16])
 }
 
 /// Hex helpers without pulling a hex crate if unavailable — use blake3 Display-like.
@@ -218,37 +211,6 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn lease_ttl_ms() -> u64 {
-    60_000
-}
-
-impl PlaybackLease {
-    pub fn with_signers(mut self, parts: Vec<([u8; 32], Vec<u8>)>) -> Self {
-        self.signer_ids = parts.iter().map(|(id, _)| *id).collect();
-        self.sigs = parts.into_iter().map(|(_, s)| s).collect();
-        self
-    }
-}
-
-pub fn build_unsigned_lease(video_id: String, seq: u64, key: [u8; 32]) -> PlaybackLease {
-    PlaybackLease {
-        video_id,
-        seq,
-        exp_ms: now_ms().saturating_add(lease_ttl_ms()),
-        key,
-        signer_ids: Vec::new(),
-        sigs: Vec::new(),
-    }
-}
-
-pub fn escrow_commitment(share_blobs: &[&[u8]]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    for s in share_blobs {
-        h.update(blake3::hash(s).as_bytes());
-    }
-    *h.finalize().as_bytes()
-}
-
 pub fn parse_hash_hex(s: &str) -> Result<[u8; 32]> {
     if s.len() != 64 {
         bail!("hash hex length {}", s.len());
@@ -264,9 +226,13 @@ pub fn parse_hash_hex(s: &str) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
+    fn rand_key() -> [u8; 32] {
+        rand::random()
+    }
+
     #[test]
     fn segment_encryption_round_trips_and_authenticates() {
-        let key = random_video_key();
+        let key = rand_key();
         let seed = random_nonce_seed();
         let nonce = segment_nonce(&seed, 3);
         let plaintext = b"graft segment payload";
@@ -276,7 +242,7 @@ mod tests {
         assert_eq!(decrypt_segment(&key, &nonce, &ct).unwrap(), plaintext);
 
         // Wrong key, wrong nonce (different segment index) and flipped bits all fail.
-        assert!(decrypt_segment(&random_video_key(), &nonce, &ct).is_err());
+        assert!(decrypt_segment(&rand_key(), &nonce, &ct).is_err());
         assert!(decrypt_segment(&key, &segment_nonce(&seed, 4), &ct).is_err());
         let mut tampered = ct.clone();
         tampered[0] ^= 1;
@@ -289,5 +255,66 @@ mod tests {
         assert_eq!(segment_nonce(&seed, 1), segment_nonce(&seed, 1));
         assert_ne!(segment_nonce(&seed, 1), segment_nonce(&seed, 2));
         assert_ne!(segment_nonce(&seed, 1), segment_nonce(&random_nonce_seed(), 1));
+    }
+
+    fn sample_capsule(secret: &SecretKey) -> KeyCapsule {
+        let dealing = crate::escrow::deal(5, 3).unwrap();
+        let creator_pubkey = *secret.public().as_bytes();
+        sign_capsule(
+            secret,
+            KeyCapsule {
+                video_id: video_id_for_escrow(&creator_pubkey, &dealing.commitments),
+                creator_pubkey,
+                seq: 0,
+                cipher: CIPHER_XCHACHA.into(),
+                nonce_seed: random_nonce_seed(),
+                segment_nonces: vec![[7u8; 24], [8u8; 24]],
+                escrow_commitments: dealing.commitments,
+                holders: (1..=5u8).map(|i| [i; 32]).collect(),
+                creator_sig: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn capsule_signature_covers_every_field() {
+        let secret = SecretKey::generate();
+        let capsule = sample_capsule(&secret);
+        verify_capsule(&capsule).unwrap();
+        assert_eq!(capsule.threshold(), 3);
+
+        let mut c = capsule.clone();
+        c.holders[0] = [0xaa; 32];
+        assert!(verify_capsule(&c).is_err(), "holders are signed");
+        let mut c = capsule.clone();
+        c.escrow_commitments[1] = crate::escrow::deal(2, 2).unwrap().commitments[1];
+        assert!(verify_capsule(&c).is_err(), "commitments are signed");
+        let mut c = capsule.clone();
+        c.segment_nonces[0][0] ^= 1;
+        assert!(verify_capsule(&c).is_err(), "nonces are signed");
+        let mut c = capsule.clone();
+        c.video_id.push('x');
+        assert!(verify_capsule(&c).is_err(), "video id is signed");
+        let mut c = capsule.clone();
+        c.seq += 1;
+        assert!(verify_capsule(&c).is_err(), "seq is signed");
+    }
+
+    #[test]
+    fn capsule_with_too_few_holders_is_rejected_even_if_signed() {
+        let secret = SecretKey::generate();
+        let mut c = sample_capsule(&secret);
+        c.holders.truncate(2);
+        let c = sign_capsule(&secret, c);
+        assert!(verify_capsule(&c).is_err());
+    }
+
+    #[test]
+    fn capsule_json_contains_no_key_material() {
+        let secret = SecretKey::generate();
+        let capsule = sample_capsule(&secret);
+        let json = serde_json::to_string(&capsule).unwrap();
+        assert!(!json.contains("lease_key"));
+        assert!(!json.contains("\"key\""));
     }
 }

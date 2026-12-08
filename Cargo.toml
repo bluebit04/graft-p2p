@@ -15,6 +15,7 @@ blake3 = "1.8.7"
 bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.8", features = ["derive"] }
+curve25519-dalek = { version = "5", features = ["group", "rand_core"] }
 iroh = "1.5.0"
 iroh-blobs = "0.105.0"
 iroh-tickets = "1.0.0"
@@ -29,3 +30,5 @@ tokio-util = "0.7.20"
 tower-http = { version = "0.7.1", features = ["limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Feldman verifiable secret sharing for per-video content keys (audited upstream).
+vsss-rs = { version = "6.0.1", features = ["std"] }

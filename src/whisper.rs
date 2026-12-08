@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::moderation::{verify_flag, FlagReceipt, SharedFlags};
-use crate::pow::{read_msg, write_msg};
+use crate::pow::{read_msg, read_msg_max, write_msg};
 use crate::reciprocity::ReciprocityLedger;
-use crate::vanguard::{
-    ModerationKind, ShamirShare, SharedVanguard,
-};
+use crate::escrow::{self, EscrowShare};
+use crate::manifest::{verify_capsule, KeyCapsule};
+use crate::vanguard::{ModerationKind, SharedVanguard};
 
 pub const WHISPER_ALPN: &[u8] = b"/graft/whisper/1";
 
@@ -61,11 +61,17 @@ pub struct ModerationReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareEscrowMsg {
     pub video_id: String,
-    pub share: ShamirShare,
-    pub creator_pubkey: [u8; 32],
+    /// The share for the receiving holder (`capsule.holders[share.index - 1]`).
+    pub share: EscrowShare,
+    /// Creator-signed capsule: carries the Feldman commitments and holder set.
+    pub capsule: KeyCapsule,
     pub ciphertext_hashes: Vec<[u8; 32]>,
+    /// Creator signature binding `ciphertext_hashes` to this capsule and holder.
     pub creator_sig: Vec<u8>,
 }
+
+/// Largest whisper message we read (capsules grow with video length).
+const MAX_WHISPER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContentAnnounce {
@@ -173,11 +179,12 @@ pub fn verify_moderation(receipt: &ModerationReceipt, threshold: usize) -> Resul
 }
 
 fn escrow_payload(msg: &ShareEscrowMsg) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    let mut h = blake3::Hasher::new_derive_key("graft 2026 share escrow v2");
+    h.update(&(msg.video_id.len() as u64).to_le_bytes());
     h.update(msg.video_id.as_bytes());
+    h.update(&msg.capsule.creator_sig);
     h.update(&[msg.share.index]);
-    h.update(&msg.share.ys);
-    h.update(&msg.creator_pubkey);
+    h.update(&(msg.ciphertext_hashes.len() as u64).to_le_bytes());
     for ch in &msg.ciphertext_hashes {
         h.update(ch);
     }
@@ -186,14 +193,14 @@ fn escrow_payload(msg: &ShareEscrowMsg) -> [u8; 32] {
 
 pub fn make_share_escrow(
     secret: &SecretKey,
-    video_id: String,
-    share: ShamirShare,
+    capsule: KeyCapsule,
+    share: EscrowShare,
     ciphertext_hashes: Vec<[u8; 32]>,
 ) -> ShareEscrowMsg {
     let mut msg = ShareEscrowMsg {
-        video_id,
+        video_id: capsule.video_id.clone(),
         share,
-        creator_pubkey: *secret.public().as_bytes(),
+        capsule,
         ciphertext_hashes,
         creator_sig: Vec::new(),
     };
@@ -201,16 +208,31 @@ pub fn make_share_escrow(
     msg
 }
 
-pub fn verify_share_escrow(msg: &ShareEscrowMsg) -> Result<()> {
+/// Check an escrow delivery as holder `self_id`: valid creator-signed capsule,
+/// we are the holder for this share index, and the share matches the capsule's
+/// Feldman commitments.
+pub fn verify_share_escrow(msg: &ShareEscrowMsg, self_id: &[u8; 32]) -> Result<()> {
+    verify_capsule(&msg.capsule)?;
+    if msg.capsule.video_id != msg.video_id {
+        bail!("escrow video id does not match capsule");
+    }
     if msg.creator_sig.len() != 64 {
         bail!("escrow sig len");
     }
+    let slot = (msg.share.index as usize)
+        .checked_sub(1)
+        .filter(|s| *s < msg.capsule.holders.len())
+        .ok_or_else(|| anyhow::anyhow!("escrow share index out of range"))?;
+    if &msg.capsule.holders[slot] != self_id {
+        bail!("capsule does not name us as holder of share {}", msg.share.index);
+    }
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&msg.creator_sig);
-    let pk = PublicKey::from_bytes(&msg.creator_pubkey)
+    let pk = PublicKey::from_bytes(&msg.capsule.creator_pubkey)
         .map_err(|e| anyhow::anyhow!("bad creator: {e}"))?;
     pk.verify(&escrow_payload(msg), &Signature::from_bytes(&sig_arr))
         .map_err(|_| anyhow::anyhow!("escrow sig invalid"))?;
+    escrow::verify_share(&msg.share, &msg.capsule.escrow_commitments)?;
     Ok(())
 }
 
@@ -225,6 +247,7 @@ pub struct WhisperProtocol {
     flags: SharedFlags,
     max_debt_bytes: u64,
     announces: SharedAnnounces,
+    self_id: [u8; 32],
 }
 
 impl WhisperProtocol {
@@ -236,6 +259,7 @@ impl WhisperProtocol {
         flags: SharedFlags,
         max_debt_bytes: u64,
         announces: SharedAnnounces,
+        self_id: [u8; 32],
     ) -> Self {
         Self {
             ledger,
@@ -245,6 +269,7 @@ impl WhisperProtocol {
             flags,
             max_debt_bytes,
             announces,
+            self_id,
         }
     }
 }
@@ -253,11 +278,14 @@ impl ProtocolHandler for WhisperProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let sender = connection.remote_id();
         let (mut send, mut recv) = connection.accept_bi().await?;
-        match handle_whisper(self, sender, &mut recv).await {
-            Ok(()) => {}
-            Err(err) => warn!("whisper reject from {sender}: {err:#}"),
-        }
-        let _ = write_msg(&mut send, &1u8).await;
+        let ack = match handle_whisper(self, sender, &mut recv).await {
+            Ok(()) => 1u8,
+            Err(err) => {
+                warn!("whisper reject from {sender}: {err:#}");
+                0u8
+            }
+        };
+        let _ = write_msg(&mut send, &ack).await;
         let _ = send.finish();
         connection.closed().await;
         Ok(())
@@ -284,7 +312,7 @@ async fn handle_whisper(
     }
     drop(proto.known_peers.lock());
 
-    let env: WhisperEnvelope = read_msg(recv).await.context("decode whisper")?;
+    let env: WhisperEnvelope = read_msg_max(recv, MAX_WHISPER_BYTES).await.context("decode whisper")?;
     match env {
         WhisperEnvelope::AuditMismatch(receipt) => {
             verify_receipt(sender, &receipt)?;
@@ -347,17 +375,33 @@ async fn handle_whisper(
             }
         }
         WhisperEnvelope::ShareEscrow(msg) => {
-            verify_share_escrow(&msg)?;
-            let mut vg = proto.vanguard.lock().expect("vg");
-            if vg.is_vanguard {
-                vg.register_video(
-                    msg.video_id.clone(),
-                    msg.creator_pubkey,
-                    msg.ciphertext_hashes,
-                    0,
-                );
-                vg.store_share(msg.video_id, msg.share);
+            verify_share_escrow(&msg, &proto.self_id)?;
+            // Only the creator can place ciphertext hashes (and thus shape the
+            // heal gate) for their own video.
+            if sender.as_bytes() != &msg.capsule.creator_pubkey {
+                bail!("escrow must come from the capsule creator");
             }
+            let mut vg = proto.vanguard.lock().expect("vg");
+            // Refuse (rather than silently drop) so the creator learns this
+            // holder did not take the share.
+            if !vg.is_vanguard {
+                bail!("not a vanguard; cannot hold escrow shares");
+            }
+            // First writer wins per video id; the id is bound to the creator,
+            // so a different creator can never collide.
+            if vg
+                .creator_of(&msg.video_id)
+                .is_some_and(|c| c != msg.capsule.creator_pubkey)
+            {
+                bail!("video already registered by another creator");
+            }
+            vg.register_video(
+                msg.video_id.clone(),
+                msg.capsule.creator_pubkey,
+                msg.ciphertext_hashes,
+                0,
+            );
+            vg.store_share(msg.video_id, msg.share, msg.capsule);
         }
         WhisperEnvelope::ContentAnnounce(ann) => {
             info!(
@@ -395,6 +439,9 @@ pub async fn send_envelope(
     let (mut send, mut recv) = conn.open_bi().await.context("open whisper bi")?;
     write_msg(&mut send, &env).await?;
     let _ = send.finish();
-    let _ack: u8 = read_msg(&mut recv).await.context("whisper ack")?;
+    let ack: u8 = read_msg(&mut recv).await.context("whisper ack")?;
+    if ack != 1 {
+        bail!("peer rejected whisper");
+    }
     Ok(())
 }
