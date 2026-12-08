@@ -1,0 +1,122 @@
+{
+  "node0": {
+    "nat": "public",
+    "region": "apac",
+    "role": "seed",
+    "tier": "fiber"
+  },
+  "node1": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "seed",
+    "tier": "fiber"
+  },
+  "node10": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node11": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node12": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node13": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node14": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node15": {
+    "nat": "cgnat",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "fiber"
+  },
+  "node16": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node17": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node18": {
+    "nat": "public",
+    "region": "apac",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node19": {
+    "nat": "public",
+    "region": "eu",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node2": {
+    "nat": "public",
+    "region": "na-east",
+    "role": "seed",
+    "tier": "fiber"
+  },
+  "node3": {
+    "nat": "public",
+    "region": "eu",
+    "role": "seed",
+    "tier": "fiber"
+  },
+  "node4": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "seed",
+    "tier": "fiber"
+  },
+  "node5": {
+    "nat": "public",
+    "region": "apac",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node6": {
+    "nat": "public",
+    "region": "eu",
+    "role": "churn",
+    "tier": "fiber"
+  },
+  "node7": {
+    "nat": "public",
+    "region": "apac",
+    "role": "honest",
+    "tier": "lossy"
+  },
+  "node8": {
+    "nat": "public",
+    "region": "na-west",
+    "role": "honest",
+    "tier": "cable"
+  },
+  "node9": {
+    "nat": "public",
+    "region": "apac",
+    "role": "churn",
+    "tier": "fiber"
+  }
+}

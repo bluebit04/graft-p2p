@@ -1,0 +1,27 @@
+[Unit]
+Description=Graft P2P media node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/graft/graft.env
+# bash splits GRAFT_ARGS; systemd alone would pass it as one argv.
+ExecStart=/bin/bash -c 'exec /opt/graft/graft ${GRAFT_ARGS}'
+WorkingDirectory=/var/lib/graft
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+# QUIC / media can be chatty
+StandardOutput=journal
+StandardError=journal
+
+# Hardening (keep /opt and /var/lib writable for data)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/graft /opt/graft
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

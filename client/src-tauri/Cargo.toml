@@ -1,0 +1,45 @@
+[package]
+name = "graft-desktop"
+version = "0.1.0"
+description = "Graft native desktop client"
+authors = ["Graft contributors"]
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "graft_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+pkg-config = "0.3"
+
+[dependencies]
+graft = { path = "../.." }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+dirs = "6"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+
+[patch.crates-io]
+noq-udp = { path = "../../vendor/noq-udp" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

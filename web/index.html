@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Graft</title>
+<link rel="stylesheet" href="/style.css"/>
+<script src="/hls.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <p class="brand"><a href="#/" id="brand-link">Graft</a></p>
+  <input class="search" id="search" type="search" placeholder="Search titles, ids…" autocomplete="off"/>
+  <div class="nav-actions">
+    <button type="button" class="btn" id="btn-upload">+ Upload</button>
+    <button type="button" class="pill" id="btn-node" title="Node status">
+      Node · <strong id="pill-peers">0</strong> · <span id="pill-ratio">—</span>
+    </button>
+  </div>
+</header>
+
+<main id="app"></main>
+
+<div class="modal" id="upload-modal" hidden>
+  <div class="modal__panel">
+    <h2>Upload video</h2>
+    <div class="drop" id="drop">Drop a video here or choose a file</div>
+    <form class="upload-form" id="upload-form">
+      <input type="file" id="file" name="file" accept="video/*,.mp4" required/>
+      <input type="text" id="title" name="title" placeholder="Title" required/>
+      <textarea id="description" name="description" rows="3" placeholder="Description (optional)"></textarea>
+      <div class="actions">
+        <button type="submit" class="btn">Publish</button>
+        <button type="button" class="btn ghost" id="upload-cancel">Cancel</button>
+      </div>
+      <p class="upload-status" id="upload-status" hidden></p>
+    </form>
+  </div>
+</div>
+
+<div class="drawer" id="node-drawer" hidden>
+  <div class="drawer__panel">
+    <h2>Node</h2>
+    <div id="node-body"></div>
+    <p style="margin-top:1.25rem"><button type="button" class="btn ghost" id="node-close">Close</button></p>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

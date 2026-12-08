@@ -1,0 +1,63 @@
+# --- Build output -----------------------------------------------------------
+target/
+/target-bookworm/
+/.cargo-docker/
+**/*.rs.bk
+
+# Local toolchain workaround: extracted -devel RPMs (webkit/libsoup/vlc headers).
+# Install system packages instead (see client/README.md); build.rs falls back here.
+/.deps/
+
+# --- Node / Tauri client ----------------------------------------------------
+node_modules/
+client/dist/
+client/dist-ssr/
+client/src-tauri/gen/
+client/src-tauri/binaries/graft*
+*.local
+
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+
+# --- Generated simulation inputs/outputs ------------------------------------
+# sim/shadow.yaml is produced by sim/generate_shadow.py (machine-specific paths).
+/sim/shadow.yaml
+# All run output lives under runs/ (swarm clusters, Shadow data dir, logs, metrics):
+#   runs/cluster/      scripts/run-swarm.sh
+#   runs/shadow.data/  shadow --data-directory runs/shadow.data
+#   runs/logs/         shadow stdout/stderr captures
+#   runs/metrics/      sim/parse_results.py output
+/runs/
+
+# --- Runtime state (node identities, ledgers, blobs) ------------------------
+/data/
+secret.key
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# --- Secrets ----------------------------------------------------------------
+.env
+.env.*
+!.env.example
+graft.env
+!deploy/graft.env.example
+*.pem
+*.key
+!vendor/**/*.key
+
+# --- Logs / editor / OS -----------------------------------------------------
+*.log
+.vscode/*
+!.vscode/extensions.json
+client/.vscode/*
+!client/.vscode/extensions.json
+.idea/
+.claude/
+.DS_Store
+*.swp
+*.swo
+*~

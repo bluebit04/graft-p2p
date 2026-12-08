@@ -1,0 +1,393 @@
+//! Graft — reciprocal P2P storage & compute node (CLI).
+
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::Result;
+use clap::Parser;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use graft::{
+    gateway,
+    p2p::{GraftRelayMode, NatKind, Node, NodeConfig},
+    sim_driver::{self, SimDriverConfig},
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "graft", about = "Decentralized reciprocal storage/compute node")]
+struct Cli {
+    /// QUIC / iroh bind port.
+    #[arg(long, default_value_t = 4101, global = true)]
+    port: u16,
+
+    /// HTTP control gateway port.
+    #[arg(long, default_value_t = 5101, global = true)]
+    http_port: u16,
+
+    /// IP to bind QUIC and HTTP sockets.
+    #[arg(long, default_value = "0.0.0.0", global = true)]
+    bind: IpAddr,
+
+    /// IP advertised in EndpointTickets / status (use Shadow host IP in sim).
+    #[arg(long, default_value = "127.0.0.1", global = true)]
+    advertise: IpAddr,
+
+    /// Disable iroh public relays and portmapper (keeps traffic on the private mesh).
+    #[arg(long, default_value_t = false, global = true)]
+    no_relay: bool,
+
+    /// Persistent data directory (secret key, blobs, sqlite).
+    #[arg(long, default_value = "./data", global = true)]
+    data_dir: PathBuf,
+
+    /// Maximum pinned blob storage in megabytes.
+    #[arg(long, default_value_t = 1024, global = true)]
+    quota_mb: u64,
+
+    /// Max reciprocity debt before refusing to serve a peer (bytes).
+    #[arg(long, default_value_t = 1024 * 1024, global = true)]
+    max_debt_bytes: u64,
+
+    /// Peer EndpointTicket (repeatable).
+    #[arg(long = "peer", global = true)]
+    peers: Vec<String>,
+
+    /// Bootstrap node HTTP base URL for peer discovery (e.g. http://11.0.0.1:5101).
+    #[arg(long, global = true)]
+    bootstrap_http: Option<String>,
+
+    /// Seconds between autonomous upload+transcode jobs (0 = disabled).
+    #[arg(long, default_value_t = 0)]
+    auto_upload_secs: u64,
+
+    /// Seconds between autonomous PoS audits (0 = disabled).
+    #[arg(long, default_value_t = 0)]
+    auto_audit_secs: u64,
+
+    /// File used by --auto-upload-secs / --sim-driver uploads.
+    #[arg(long)]
+    upload_file: Option<PathBuf>,
+
+    /// Enable sim driver defaults (upload=20s, audit=15s) when intervals are 0.
+    #[arg(long, default_value_t = false)]
+    sim_driver: bool,
+
+    /// Adversarial: refuse blob GET and compute jobs; fetch aggressively.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["corruptor", "sybil_leech"])]
+    leech: bool,
+
+    /// Adversarial: periodically zero pinned blob `.data` files.
+    #[arg(long, default_value_t = false, conflicts_with = "sybil_leech")]
+    corruptor: bool,
+
+    /// Sybil-leech: leech + refuse audits; cycle PoW identity after ≥3 unique rejects.
+    #[arg(long, default_value_t = false)]
+    sybil_leech: bool,
+
+    /// Require push+audit onboarding before serving brand-new peers (default true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    work_first: bool,
+
+    /// Static PoW difficulty (leading zero bits of BLAKE3(NodeId)). Shadow-friendly default 8; production ~16.
+    #[arg(long, default_value_t = 8, global = true)]
+    pow_c1: u32,
+
+    /// Dynamic PoW difficulty (leading zero bits of BLAKE3(NodeId||nonce)). Shadow-friendly default 8; production ~16.
+    #[arg(long, default_value_t = 8, global = true)]
+    pow_c2: u32,
+
+    /// Target known-peer degree; PEX grows the mesh until this count (0 = disable PEX loop).
+    #[arg(long, default_value_t = 16)]
+    target_peers: usize,
+
+    /// NAT class: public (direct dials OK) or cgnat (cannot dial other cgnat peers directly).
+    #[arg(long, default_value = "public")]
+    nat: String,
+
+    /// CGNAT↔CGNAT relay strategy: swarm (public peers) or external (dedicated relay0).
+    #[arg(long, default_value = "swarm")]
+    relay_mode: String,
+
+    /// HTTP base of the dedicated external relay (discovers relay_ticket from /status).
+    #[arg(long)]
+    relay_http: Option<String>,
+
+    /// This process is a dedicated non-bartering relay server.
+    #[arg(long, default_value_t = false)]
+    relay_server_only: bool,
+
+    /// Hold Vanguard quorum key shares and co-sign leases / moderation.
+    #[arg(long, default_value_t = false)]
+    vanguard: bool,
+
+    /// Quorum threshold for leases and moderation receipts (default 3).
+    #[arg(long, default_value_t = 3)]
+    vanguard_threshold: usize,
+
+    /// Weighted flag sum that triggers provisional pause.
+    #[arg(long, default_value_t = 3.0)]
+    flag_threshold: f64,
+
+    /// Sim role: publishes a violating video for pause→revoke.
+    #[arg(long, default_value_t = false)]
+    bad_uploader: bool,
+
+    /// Sim role: low-reciprocity mass-flag / comment spam.
+    #[arg(long, default_value_t = false)]
+    brigader: bool,
+
+    /// Geographic region label (na-east, na-west, eu, apac).
+    #[arg(long, default_value = "unknown", global = true)]
+    region: String,
+
+    /// Bind address for the SPA/API gateway (default 127.0.0.1:7101).
+    #[arg(long, default_value = "127.0.0.1:7101")]
+    http_listen: String,
+}
+
+fn wipe_identity(data_dir: &Path) {
+    for name in ["secret.key", "pow.nonce"] {
+        let path = data_dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => info!("wiped identity file {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => warn!("failed to wipe {}: {err}", path.display()),
+        }
+    }
+}
+
+fn build_config(cli: &Cli) -> NodeConfig {
+    let corruptor = cli.corruptor && !cli.relay_server_only;
+    let sybil_leech = cli.sybil_leech && !cli.relay_server_only;
+    let leech = (cli.leech || sybil_leech) && !corruptor && !cli.relay_server_only;
+    let nat = NatKind::parse(&cli.nat);
+    let relay_mode = GraftRelayMode::parse(&cli.relay_mode);
+    NodeConfig {
+        port: cli.port,
+        http_port: cli.http_port,
+        bind: cli.bind,
+        advertise: cli.advertise,
+        no_relay: cli.no_relay,
+        data_dir: cli.data_dir.clone(),
+        quota_mb: cli.quota_mb,
+        max_debt_bytes: cli.max_debt_bytes,
+        peers: cli.peers.clone(),
+        leech: leech && !sybil_leech,
+        corruptor,
+        sybil_leech,
+        work_first: cli.work_first && !cli.relay_server_only,
+        pow_c1: cli.pow_c1,
+        pow_c2: cli.pow_c2,
+        nat,
+        relay_mode,
+        relay_http: cli.relay_http.clone(),
+        relay_server_only: cli.relay_server_only,
+        vanguard: cli.vanguard && !cli.relay_server_only,
+        vanguard_threshold: cli.vanguard_threshold.max(1),
+        flag_threshold: cli.flag_threshold,
+        bad_uploader: cli.bad_uploader && !cli.relay_server_only,
+        brigader: cli.brigader && !cli.relay_server_only,
+        region: cli.region.clone(),
+        http_listen: cli.http_listen.clone(),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    let mut auto_upload_secs = cli.auto_upload_secs;
+    let mut auto_audit_secs = cli.auto_audit_secs;
+    if cli.sim_driver {
+        if auto_upload_secs == 0 {
+            auto_upload_secs = 20;
+        }
+        if auto_audit_secs == 0 {
+            auto_audit_secs = 15;
+        }
+    }
+
+    let sybil_leech = cli.sybil_leech && !cli.relay_server_only;
+    let leech = (cli.leech || sybil_leech)
+        && !(cli.corruptor && !cli.relay_server_only)
+        && !cli.relay_server_only;
+    let config = build_config(&cli);
+
+    // Dedicated relay servers do not run the sim upload/audit driver.
+    if cli.relay_server_only {
+        auto_upload_secs = 0;
+        auto_audit_secs = 0;
+    }
+
+    loop {
+        let (reset_tx, mut reset_rx) = tokio::sync::watch::channel(false);
+        // Keep a sender alive for non-sybil nodes so wait_for does not complete
+        // on channel close and falsely trigger the restart loop.
+        let _reset_tx_keep = reset_tx.clone();
+
+        let node = Node::start(config.clone()).await?;
+        let status = node.status()?;
+        info!(
+            "ready node_id={} ticket={} peers={:?} max_debt_bytes={} advertise={} leech={} sybil={} corruptor={} work_first={} nat={} relay_mode={} region={}",
+            status.node_id,
+            status.ticket,
+            status.peers,
+            status.max_debt_bytes,
+            config.advertise,
+            leech,
+            sybil_leech,
+            config.corruptor,
+            config.work_first,
+            config.nat.as_str(),
+            config.relay_mode.as_str(),
+            config.region
+        );
+
+        let node = Arc::new(node);
+        let driver = sim_driver::spawn(
+            node.clone(),
+            SimDriverConfig {
+                bootstrap_http: cli.bootstrap_http.clone(),
+                relay_http: cli.relay_http.clone(),
+                auto_upload_secs,
+                auto_audit_secs,
+                upload_file: cli.upload_file.clone(),
+                leech,
+                sybil_leech,
+                target_peers: if cli.relay_server_only {
+                    0
+                } else {
+                    cli.target_peers
+                },
+                reset_tx: sybil_leech.then_some(reset_tx),
+                vanguard: config.vanguard,
+                bad_uploader: config.bad_uploader,
+                brigader: config.brigader,
+            },
+        );
+
+        let mut http = tokio::spawn(gateway::serve(
+            node.clone(),
+            config.bind,
+            config.http_port,
+        ));
+
+        // Always bind the unified SPA+API router on --http-listen (default 127.0.0.1:7101).
+        let mut gateway_http = Some(tokio::spawn(gateway::serve_listen(
+            node.clone(),
+            config.http_listen.clone(),
+        )));
+
+        let exit_reason = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutdown signal received");
+                "ctrl_c"
+            }
+            res = &mut http => {
+                match res {
+                    Ok(Ok(())) => {
+                        info!("http gateway exited");
+                        "http"
+                    }
+                    Ok(Err(err)) => {
+                        driver.abort();
+                        if let Some(h) = gateway_http.take() {
+                            h.abort();
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Some(node) = Arc::into_inner(node) {
+                            let _ = node.shutdown().await;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        driver.abort();
+                        if let Some(h) = gateway_http.take() {
+                            h.abort();
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Some(node) = Arc::into_inner(node) {
+                            let _ = node.shutdown().await;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            res = async {
+                if let Some(h) = gateway_http.as_mut() {
+                    h.await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                match res {
+                    Ok(Ok(())) => {
+                        info!("gateway exited");
+                        "gateway_http"
+                    }
+                    Ok(Err(err)) => {
+                        driver.abort();
+                        http.abort();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Some(node) = Arc::into_inner(node) {
+                            let _ = node.shutdown().await;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        driver.abort();
+                        http.abort();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Some(node) = Arc::into_inner(node) {
+                            let _ = node.shutdown().await;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            ok = reset_rx.wait_for(|v| *v), if sybil_leech => {
+                if ok.is_ok() {
+                    info!("sim_event sybil_reset");
+                    "sybil_reset"
+                } else {
+                    "ctrl_c"
+                }
+            }
+        };
+
+        http.abort();
+        if let Some(h) = gateway_http.take() {
+            h.abort();
+        }
+        driver.abort();
+        // Give aborting tasks a moment to drop Arc refs.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match Arc::into_inner(node) {
+            Some(node) => {
+                if let Err(err) = node.shutdown().await {
+                    warn!("node shutdown after {exit_reason}: {err:#}");
+                }
+            }
+            None => warn!("node Arc still held after {exit_reason}; skipping clean shutdown"),
+        }
+
+        if exit_reason == "sybil_reset" {
+            wipe_identity(&config.data_dir);
+            continue;
+        }
+        break;
+    }
+
+    Ok(())
+}

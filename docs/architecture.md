@@ -1,0 +1,218 @@
+# Graft architecture
+
+> Experimental proof of concept. The cryptography and trust mechanisms
+> described here have not been audited. See the notice in the
+> [README](../README.md).
+
+Graft is a tokenless, reciprocal peer-to-peer network for storing and
+transcoding video. Every node donates disk and idle compute and is paid back in
+the same currency: bytes and compute units are tracked per peer in a local
+ledger, and peers that take more than they give are throttled. There is no
+blockchain, no token and no central server; a node only needs to be told about
+one other peer to join.
+
+This document describes the code as it exists in this repository. It replaces
+an earlier phase-by-phase build brief.
+
+## Components
+
+```mermaid
+flowchart LR
+    subgraph clientApp [Desktop client - Tauri v2]
+        ui[TypeScript UI]
+        player[libVLC embed]
+        inproc[In-process node]
+    end
+    subgraph nodeProc [Graft node - Rust]
+        gateway[gateway - axum HTTP]
+        p2p[p2p - iroh endpoint]
+        storage[storage - iroh-blobs FsStore]
+        ledger[reciprocity - SQLite ledger]
+        compute[compute - ffmpeg jobs]
+        manifest[manifest - encrypted HLS]
+        vanguard[vanguard - Shamir escrow]
+        audit[audit - proof of storage]
+        pow[pow - identity PoW]
+        comments[comments and moderation]
+        relay[relay and pex]
+    end
+    ui --> inproc
+    player --> gateway
+    inproc --> nodeProc
+    gateway --> manifest
+    gateway --> storage
+    p2p --> storage
+    p2p --> ledger
+    p2p --> audit
+    p2p --> compute
+    p2p --> vanguard
+    p2p --> comments
+    p2p --> relay
+    p2p --> pow
+    compute --> manifest
+```
+
+The same library crate (`src/lib.rs`) is linked by the CLI binary
+(`src/main.rs`) and by the Tauri desktop app (`client/src-tauri`). Headless
+servers run the CLI under systemd (`deploy/`); desktop users run an in-process
+node inside the app.
+
+## Source map
+
+| Module | Responsibility |
+| --- | --- |
+| `src/main.rs` | CLI entry point (`clap`): ports, data dir, quota, NAT class, adversarial sim roles. |
+| `src/p2p.rs` | iroh `Endpoint` and `iroh-blobs` setup, peer management, connection gating, audit and publish orchestration. |
+| `src/storage.rs` | Quota-enforced blob store on `iroh-blobs` `FsStore`; pins assigned hashes. |
+| `src/reciprocity.rs` | Barter ledger in SQLite: bytes and compute served/received per peer, audit counters, trust score, throttling, onboarding. |
+| `src/audit.rs` | Proof-of-storage challenges (`/graft/audit/1`): random byte-range BLAKE3 checks against a peer's pinned blobs. |
+| `src/pow.rs` | Two-stage proof-of-work identity (`/graft/id/1`): static `c1` on the node id, dynamic `c2` on node id plus nonce. |
+| `src/compute.rs` | Distributed ffmpeg HLS transcode jobs (`/graft/compute/1`); hardware encoder selection. |
+| `src/manifest.rs` | Encrypted HLS manifests, creator-signed key capsules, playback leases. |
+| `src/vanguard.rs` | Vanguard quorum: Shamir secret sharing over GF(256), moderation state, lease co-signing. |
+| `src/moderation.rs` | Reciprocity-weighted community flags and provisional pause. |
+| `src/comments.rs` | Signed, append-only per-video comment log (`/graft/comments/1`) with hide, vote and spam messages. |
+| `src/whisper.rs` | Small gossip channel (`/graft/whisper/1`) for audit mismatches, moderation, flags and escrow. |
+| `src/pex.rs` | Bounded peer exchange (`/graft/pex/1`) that grows the mesh toward `--target-peers`. |
+| `src/relay.rs` | Application-layer circuit relay (`/graft/relay/1`) for CGNAT-to-CGNAT paths. |
+| `src/gateway.rs` | Axum control plane: JSON API, HLS decryption and serving. Loopback by default. |
+| `src/sim_driver.rs` | In-process autonomous workload used by the Shadow simulations. |
+| `client/` | Tauri v2 desktop app (TypeScript UI, Rust shell, embedded libVLC). |
+| `sim/` | Shadow topology generator, result parser, fixtures. |
+| `deploy/` | systemd unit, installer and env template for real hosts. |
+| `web/` | Static browser player page and vendored `hls.js`. |
+
+All peer-to-peer protocols run over QUIC (iroh) with a distinct ALPN per
+protocol: blobs, audit, compute, comments, whisper, pex, relay and identity.
+
+## Transport and storage
+
+- **Transport.** `iroh` provides QUIC connections, NAT traversal and node
+  identity (an Ed25519 key). Nodes may run with `--no-relay` on a private mesh
+  and advertise an explicit address.
+- **Blobs.** Content is addressed by BLAKE3 hash and transferred with
+  `iroh-blobs` verified streaming, so a receiver rejects corrupted data as it
+  arrives.
+- **Quota.** Each node enforces `--quota-mb` on pinned data.
+
+## Identity and sybil resistance
+
+Node ids must satisfy a two-stage proof of work (`src/pow.rs`):
+
+1. **Static (`c1`)**: `BLAKE3(node_id)` has at least `c1` leading zero bits.
+   The key is ground once and persisted.
+2. **Dynamic (`c2`)**: `BLAKE3(node_id || nonce)` has at least `c2` leading zero
+   bits, with the nonce stored beside the key.
+
+Peers exchange these proofs on `/graft/id/1` and drop peers that fail. Defaults
+are low (8 bits) so simulations are fast; the CLI help suggests about 16 for
+real deployments. This raises the cost of minting identities; it does not by
+itself stop a well-resourced attacker.
+
+## Reciprocity and proof of storage
+
+`src/reciprocity.rs` keeps one ledger row per peer. Serving a peer is allowed
+when the peer's deficit (bytes we served minus bytes received) is within the
+cap:
+
+- With **work-first** enabled (default), a brand-new peer is not served until
+  it has onboarded (contributed work and passed an audit), and until then is
+  limited by a small cold-start cap. A throttle caused by a failed audit stays
+  in place until the peer passes a later audit.
+- With work-first off, the full `--max-debt-bytes` cap applies and an
+  over-debt throttle clears itself once the deficit is back under the cap.
+
+`src/audit.rs` issues random byte-range BLAKE3 challenges. A pass raises trust
+and clears throttling; a mismatch lowers trust sharply and throttles; a timeout
+is counted but is not treated as proof of misbehavior. Trust is clamped to
+0-100.
+
+## Encrypted HLS and key escrow
+
+Published video is transcoded to HLS and encrypted segment by segment:
+
+- **Cipher.** XChaCha20-Poly1305 with a per-video 32-byte key and a unique
+  24-byte nonce per segment, derived from a per-video seed and the segment
+  index (`src/manifest.rs`). Storage peers only ever hold ciphertext.
+- **Key capsule.** A creator-signed `KeyCapsule` binds the video id, sequence
+  number, nonce schedule and a commitment to the escrow shares.
+- **Shamir escrow.** The video key is split with Shamir secret sharing over
+  GF(256) (`src/vanguard.rs`), by default 3-of-5, and the shares are held by
+  *vanguard* nodes. No single vanguard can decrypt.
+- **Playback lease.** To watch, a client asks the vanguards for a short-lived
+  `PlaybackLease` that carries the reconstructed key and is co-signed by a
+  quorum. The gateway decrypts segments for the local player using the lease.
+
+```mermaid
+sequenceDiagram
+    participant Creator
+    participant Vanguards
+    participant Storage as Storage peers
+    participant Viewer
+    Creator->>Creator: transcode to HLS, encrypt segments
+    Creator->>Storage: push ciphertext blobs
+    Creator->>Vanguards: distribute Shamir shares plus signed capsule
+    Viewer->>Storage: fetch manifest and ciphertext
+    Viewer->>Vanguards: request playback lease
+    Vanguards-->>Viewer: quorum co-signed lease with key
+    Viewer->>Viewer: decrypt and play
+```
+
+Moderation uses the same quorum. Community flags are weighted by the
+reporter's trust, contribution and uptime (`src/moderation.rs`). Crossing the
+flag threshold produces a provisional **pause**; vanguards can then revoke,
+which stops lease issuance and lets them shred their shares
+(`Pause` / `Unpause` / `Revoke` in `src/vanguard.rs`).
+
+Known limitations: the escrow is only as strong as the vanguard set, the
+vanguard set is currently configured rather than elected, and none of this has
+been independently reviewed.
+
+## Distributed transcoding
+
+`src/compute.rs` queues ffmpeg HLS jobs and can delegate them to an idle peer
+over `/graft/compute/1`, importing results into the blob store. Selection rules
+encoded in the code (and its unit tests):
+
+- H.264 that is already TV-safe is copied rather than re-encoded.
+- Heavy transcodes require a hardware encoder (`h264_nvenc`, then
+  `h264_vaapi`); software encoding of heavy jobs is refused. Light jobs may
+  fall back to software.
+- Compute served and received is credited in the same reciprocity ledger.
+
+## Comments
+
+`src/comments.rs` implements a per-video append-only log of Ed25519-signed
+messages: posts, hide tombstones, upvotes and spam flags. Spam-flag signatures
+carry a domain tag so a signed upvote cannot be replayed as a spam flag.
+
+## Networking: CGNAT, relay and peer exchange
+
+Peers behind carrier-grade NAT cannot dial each other directly.
+`--nat cgnat|public` marks a node's class, and `src/relay.rs` provides an
+application-layer circuit relay run by public peers (`--relay-mode swarm`) or a
+dedicated relay (`--relay-mode external`). `src/pex.rs` gossips bounded sets of
+endpoint tickets so the mesh grows toward `--target-peers` without a central
+directory.
+
+## Desktop client
+
+`client/` is a Tauri v2 app. It runs a full node in-process, serves HLS and
+thumbnails to its own player over loopback, and embeds **libVLC** for
+playback. On Linux it currently forces `GDK_BACKEND=x11` (X11 or XWayland is
+required). See [client/README.md](../client/README.md).
+
+## Simulation and test harness
+
+- `scripts/run-swarm.sh` boots three real node processes on localhost and
+  checks a blob transfer, a passing audit, a failing audit after on-disk
+  corruption, and an HLS transcode with a node kill. Output goes under
+  `runs/cluster/`.
+- `sim/generate_shadow.py` generates a [Shadow](https://shadow.github.io/)
+  topology (heterogeneous access tiers, CGNAT, packet loss, and adversarial
+  roles: leech, sybil, corruptor, churn). `sim/parse_results.py` summarizes the
+  logs. Output goes under `runs/`.
+- `vendor/noq-udp` is a small patch so QUIC can bind under Shadow's UDP stack.
+
+Unit tests cover the trust primitives (Shamir, proof of work, ledger
+accounting, signatures) and transcode selection: `cargo test`.

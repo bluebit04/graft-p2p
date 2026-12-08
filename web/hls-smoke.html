@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>HLS smoke</title>
+<script src="/hls.min.js"></script>
+</head>
+<body>
+<video id="v" controls width="640" height="360"></video>
+<pre id="log"></pre>
+<script>
+const log = (m) => { document.getElementById('log').textContent += m + '\n'; };
+const params = new URLSearchParams(location.search);
+const id = params.get('id');
+const video = document.getElementById('v');
+const src = '/graft/' + id + '/playlist.m3u8';
+log('Hls=' + !!window.Hls + ' supported=' + !!(window.Hls && Hls.isSupported()));
+log('src=' + src);
+if (window.Hls && Hls.isSupported()) {
+  const hls = new Hls({ enableWorker: false });
+  hls.loadSource(src);
+  hls.attachMedia(video);
+  hls.on(Hls.Events.MANIFEST_PARSED, () => {
+    log('MANIFEST_PARSED duration pending');
+    video.play().then(() => log('play ok')).catch((e) => log('play: ' + e.name + ' ' + e.message));
+  });
+  hls.on(Hls.Events.ERROR, (_, d) => {
+    log('ERROR fatal=' + d.fatal + ' ' + d.type + ' ' + d.details + ' ' + JSON.stringify(d.response || {}));
+  });
+  setTimeout(() => {
+    log('readyState=' + video.readyState + ' duration=' + video.duration + ' buffered=' + (video.buffered.length ? video.buffered.end(0) : 0));
+  }, 2500);
+} else {
+  log('NO HLS');
+}
+</script>
+</body>
+</html>
