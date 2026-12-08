@@ -80,9 +80,11 @@ start_node() {
   "${BIN}" \
     --port "${port}" \
     --http-port "${http}" \
+    --http-listen "127.0.0.1:$((http + 2000))" \
     --data-dir "${datadir}" \
     --quota-mb 64 \
     --max-debt-bytes $((64 * 1024 * 1024)) \
+    --work-first false \
     "$@" \
     >"${LOG_DIR}/node-${idx}.log" 2>&1 &
   PIDS+=("$!")
