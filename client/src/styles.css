@@ -285,7 +285,7 @@ button.ghost {
 
 .player-shell {
   border: 1px solid var(--line);
-  background: #050607;
+  background: transparent;
   aspect-ratio: 16 / 9;
   position: relative;
   overflow: hidden;
@@ -294,7 +294,7 @@ button.ghost {
 .player-viewport {
   position: absolute;
   inset: 0;
-  background: #000;
+  background: transparent;
 }
 
 .player-controls {

@@ -7,14 +7,14 @@ Native desktop client for Graft. Runs an **in-process** Graft node (quota, mesh,
 - Rust toolchain + Tauri 2 GTK deps:
   `sudo dnf install webkit2gtk4.1-devel libsoup3-devel javascriptcoregtk4.1-devel openssl-devel gcc`
 - `vlc` runtime + `vlc-devel` for building (`sudo dnf install vlc vlc-devel`)
-- Embedded playback uses **libVLC** on an X11/XWayland drawable. The app sets `GDK_BACKEND=x11` when unset. Native Wayland is not supported yet.
+- Embedded playback uses **libVLC** (decode, audio, subtitles). Frames are drawn in a GTK widget on the session backend, Wayland or X11. The app does not set `GDK_BACKEND`.
 
 ```bash
 cd client
 npm run tauri dev
 ```
 
-`src-tauri` sets `GDK_BACKEND=x11`, `__NV_DISABLE_EXPLICIT_SYNC=1`, and `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux. Optional: `GRAFT_AUTO_WATCH=<content_id>` loads that item’s HLS into the embed surface on startup.
+`src-tauri` sets `__NV_DISABLE_EXPLICIT_SYNC=1` and `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux. It does not force `GDK_BACKEND`. Optional: `GRAFT_AUTO_WATCH=<content_id>` loads that item’s HLS into the video widget on startup.
 
 App data lives under `~/.local/share/graft-desktop/` (settings + node data dir).
 

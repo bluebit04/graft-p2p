@@ -4,6 +4,20 @@
 
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 
+pub type VideoLockCb =
+    unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void;
+pub type VideoUnlockCb = unsafe extern "C" fn(*mut c_void, *mut c_void, *const *mut c_void);
+pub type VideoDisplayCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
+pub type VideoFormatCb = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *mut c_char,
+    *mut c_uint,
+    *mut c_uint,
+    *mut c_uint,
+    *mut c_uint,
+) -> c_uint;
+pub type VideoCleanupCb = unsafe extern "C" fn(*mut c_void);
+
 pub type libvlc_instance_t = c_void;
 pub type libvlc_media_t = c_void;
 pub type libvlc_media_player_t = c_void;
@@ -62,8 +76,18 @@ unsafe extern "C" {
     pub fn libvlc_media_player_get_length(mp: *mut libvlc_media_player_t) -> i64;
     pub fn libvlc_media_player_set_rate(mp: *mut libvlc_media_player_t, rate: f32) -> c_int;
     pub fn libvlc_media_player_get_rate(mp: *mut libvlc_media_player_t) -> f32;
-    pub fn libvlc_media_player_set_xwindow(mp: *mut libvlc_media_player_t, drawable: u32);
-    pub fn libvlc_media_player_set_hwnd(mp: *mut libvlc_media_player_t, drawable: *mut c_void);
+    pub fn libvlc_video_set_callbacks(
+        mp: *mut libvlc_media_player_t,
+        lock: Option<VideoLockCb>,
+        unlock: Option<VideoUnlockCb>,
+        display: Option<VideoDisplayCb>,
+        opaque: *mut c_void,
+    );
+    pub fn libvlc_video_set_format_callbacks(
+        mp: *mut libvlc_media_player_t,
+        setup: Option<VideoFormatCb>,
+        cleanup: Option<VideoCleanupCb>,
+    );
 
     pub fn libvlc_video_get_size(
         mp: *mut libvlc_media_player_t,

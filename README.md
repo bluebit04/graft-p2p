@@ -117,9 +117,9 @@ installs a systemd unit; copy and edit
 
 ### Desktop client
 
-The client is Linux-only for now and **requires X11 or XWayland** (the app sets
-`GDK_BACKEND=x11` and embeds libVLC into an X11 drawable). Native Wayland is not
-supported yet.
+The client is Linux-only for now. Playback is libVLC drawn into a GTK widget, so
+it follows the session backend (Wayland or X11). The app does not set
+`GDK_BACKEND`.
 
 ```bash
 # Fedora example; adjust for your distribution

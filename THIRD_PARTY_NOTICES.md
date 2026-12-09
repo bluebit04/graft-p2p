@@ -29,8 +29,8 @@ licenses (see below).
 ## Runtime dependencies (not distributed here)
 
 - **libVLC / VLC** (LGPL-2.1+ libraries, GPL-2.0+ application): the desktop
-  client links against libVLC for embedded playback on X11 or XWayland. Native
-  Wayland is not supported yet. This linkage is why the client is distributed
+  client links against libVLC for playback. Frames are presented in a GTK
+  widget on Wayland or X11. This linkage is why the client is distributed
   under GPL-3.0-or-later.
 - **FFmpeg**: the node invokes the system `ffmpeg` and `ffprobe` binaries for
   HLS segmentation and transcoding. FFmpeg's license depends on how your

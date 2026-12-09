@@ -2,7 +2,7 @@ mod commands;
 mod node_handle;
 mod player;
 mod settings;
-mod surface;
+mod video_overlay;
 mod vlc_ffi;
 
 use std::sync::Arc;
@@ -105,12 +105,8 @@ pub fn run() {
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 let st = app.state::<AppState>();
-                match surface::parent_xid_from_tauri(&win) {
-                    Ok(xid) => {
-                        info!("main window XID={xid:#x}");
-                        st.player.set_parent_xid(xid);
-                    }
-                    Err(err) => tracing::error!("parent XID: {err:#}"),
+                if let Err(err) = st.player.attach_view(&win) {
+                    tracing::error!("video overlay: {err:#}");
                 }
             }
 

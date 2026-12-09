@@ -9,13 +9,13 @@ fn main() {
         .canonicalize()
         .unwrap_or_else(|_| manifest.join("../../.deps/usr/include"));
 
-    // Prefer extracted devel stubs + system sonames (no root for vlc-devel install).
-    if deps_lib.join("libvlc.so").exists()
-        || std::path::Path::new("/usr/lib64/libvlc.so.5").exists()
+    // Prefer a devel symlink (`libvlc.so`), then pkg-config, then the runtime soname.
+    // The FFI does not include C headers, so a runtime install is enough to link.
+    let unversioned = deps_lib.join("libvlc.so").exists()
         || std::path::Path::new("/usr/lib64/libvlc.so").exists()
-        || std::path::Path::new("/usr/lib/libvlc.so").exists()
-    {
-        if deps_lib.exists() {
+        || std::path::Path::new("/usr/lib/libvlc.so").exists();
+    if unversioned {
+        if deps_lib.join("libvlc.so").exists() {
             println!("cargo:rustc-link-search=native={}", deps_lib.display());
         }
         println!("cargo:rustc-link-search=native=/usr/lib64");
@@ -28,6 +28,10 @@ fn main() {
         for p in &lib.include_paths {
             println!("cargo:include={}", p.display());
         }
+    } else if std::path::Path::new("/usr/lib64/libvlc.so.5").exists() {
+        println!("cargo:rustc-link-search=native=/usr/lib64");
+        println!("cargo:rustc-link-arg=-l:libvlc.so.5");
+        println!("cargo:rustc-link-arg=-l:libvlccore.so.9");
     } else {
         panic!(
             "libvlc not found. Install runtime + headers \

@@ -307,9 +307,7 @@ pub async fn player_attach_window(
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "main window missing".to_string())?;
-    let xid = crate::surface::parent_xid_from_tauri(&win).map_err(map_err)?;
-    state.player.set_parent_xid(xid);
-    Ok(())
+    state.player.attach_view(&win).map_err(map_err)
 }
 
 #[tauri::command]
