@@ -248,9 +248,9 @@ directory.
 ## Desktop client
 
 `client/` is a Tauri v2 app. It runs a full node in-process, serves HLS and
-thumbnails to its own player over loopback, and embeds **libVLC** for
-playback. On Linux it currently forces `GDK_BACKEND=x11` (X11 or XWayland is
-required). See [client/README.md](../client/README.md).
+thumbnails to its own player over loopback, and embeds **libmpv** for
+playback (X11 `wid` or Wayland OpenGL via `gtk::GLArea`). See
+[client/README.md](../client/README.md).
 
 ## Simulation and test harness
 
@@ -262,7 +262,11 @@ required). See [client/README.md](../client/README.md).
   topology (heterogeneous access tiers, CGNAT, packet loss, and adversarial
   roles: leech, sybil, corruptor, churn). `sim/parse_results.py` summarizes the
   logs. Output goes under `runs/`.
-- `vendor/noq-udp` is a small patch so QUIC can bind under Shadow's UDP stack.
+- `vendor/noq-udp` is a path-patched fork of n0's `noq-udp` 1.5.0 (see
+  [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). Shadow's UDP stack
+  returns `ENOPROTOOPT` for `IP_PKTINFO` and has no `recvmmsg`; the unix
+  backend in `vendor/noq-udp/src/unix.rs` tolerates those so iroh QUIC can
+  bind inside Shadow. Root `Cargo.toml` pins it via `[patch.crates-io]`.
 
 Unit tests cover the trust primitives (Feldman escrow, lease grants, proof of
 work, ledger accounting, signatures) and transcode selection: `cargo test`.
