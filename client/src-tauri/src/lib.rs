@@ -2,8 +2,9 @@ mod commands;
 mod node_handle;
 mod player;
 mod settings;
+mod gl_overlay;
+mod mpv_ffi;
 mod surface;
-mod vlc_ffi;
 
 use std::sync::Arc;
 
@@ -15,12 +16,12 @@ use tauri::{
 };
 use tracing::info;
 
-use crate::{node_handle::NodeHandle, player::VlcPlayer, settings::DesktopSettings};
+use crate::{node_handle::NodeHandle, player::MpvPlayer, settings::DesktopSettings};
 
 pub struct AppState {
     pub settings: Mutex<DesktopSettings>,
     pub node: Arc<NodeHandle>,
-    pub player: Arc<VlcPlayer>,
+    pub player: Arc<MpvPlayer>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,7 +34,7 @@ pub fn run() {
         .init();
 
     let settings = crate::settings::load_settings();
-    let player = Arc::new(VlcPlayer::new().expect("libvlc player"));
+    let player = Arc::new(MpvPlayer::new().expect("libmpv player"));
     player.set_hwdec(&settings.hwdec);
 
     let node = Arc::new(NodeHandle::new());
@@ -83,6 +84,7 @@ pub fn run() {
             commands::pick_directory,
             commands::copy_ticket,
             commands::gateway_base,
+            commands::gateway_token,
             commands::player_load,
             commands::player_play,
             commands::player_pause,
@@ -103,12 +105,24 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                match surface::parent_xid_from_tauri(&win) {
-                    Ok(xid) => {
-                        info!("main window XID={xid:#x}");
-                        app.state::<AppState>().player.set_parent_xid(xid);
+                let st = app.state::<AppState>();
+                if st.player.uses_render_api() {
+                    match win.gtk_window() {
+                        Ok(gtk_win) => {
+                            if let Err(err) = gl_overlay::attach(&gtk_win, st.player.clone()) {
+                                tracing::error!("GLArea overlay: {err:#}");
+                            }
+                        }
+                        Err(err) => tracing::error!("gtk_window: {err}"),
                     }
-                    Err(err) => tracing::error!("parent XID: {err:#}"),
+                } else {
+                    match surface::parent_xid_from_tauri(&win) {
+                        Ok(xid) => {
+                            info!("main window XID={xid:#x}");
+                            st.player.set_parent_xid(xid);
+                        }
+                        Err(err) => tracing::error!("parent XID: {err:#}"),
+                    }
                 }
             }
 
@@ -127,12 +141,11 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                         let st = handle.state::<AppState>();
-                        let base = st.node.media_base();
                         if let Err(err) = st.player.set_bounds(220, 48, 960, 540) {
                             tracing::error!("auto-watch bounds: {err:#}");
                             return;
                         }
-                        let url = format!("{base}/graft/{id}/playlist.m3u8");
+                        let url = st.node.media_url(&format!("/graft/{id}/playlist.m3u8"));
                         if let Err(err) = st.player.load(&url) {
                             tracing::error!("auto-watch load: {err:#}");
                             return;

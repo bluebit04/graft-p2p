@@ -1,18 +1,19 @@
 //! Video-attached append-only comment log over `/graft/comments/1`.
 
+use crate::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::{
+    Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, Signature,
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr, EndpointId, PublicKey, SecretKey, Signature,
 };
 use rusqlite::Connection as SqliteConnection;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::pow::{self, PowConfig};
 use crate::reciprocity::ReciprocityLedger;
@@ -61,8 +62,13 @@ pub enum CommentMsg {
     Hide(HideTombstone),
     Spam(FlagSpam),
     Vote(Upvote),
-    SyncHeads { video_id: String },
-    SyncReply { comments: Vec<Comment>, hides: Vec<HideTombstone> },
+    SyncHeads {
+        video_id: String,
+    },
+    SyncReply {
+        comments: Vec<Comment>,
+        hides: Vec<HideTombstone>,
+    },
 }
 
 fn comment_payload(c: &Comment) -> [u8; 32] {
@@ -245,26 +251,26 @@ impl CommentStore {
             hidden: Mutex::new(HashSet::new()),
         };
         {
-            let conn = store.conn.lock().expect("comments lock");
-            if let Ok(mut stmt) = conn.prepare("SELECT comment_hash, weight FROM spam_votes") {
-                if let Ok(rows) = stmt.query_map([], |row| {
+            let conn = store.conn.lock_safe();
+            if let Ok(mut stmt) = conn.prepare("SELECT comment_hash, weight FROM spam_votes")
+                && let Ok(rows) = stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-                }) {
-                    let mut map = store.spam_weights.lock().expect("spam");
-                    for row in rows.flatten() {
-                        if let Some(h) = parse_hash32(&row.0) {
-                            *map.entry(h).or_insert(0.0) += row.1;
-                        }
+                })
+            {
+                let mut map = store.spam_weights.lock_safe();
+                for row in rows.flatten() {
+                    if let Some(h) = parse_hash32(&row.0) {
+                        *map.entry(h).or_insert(0.0) += row.1;
                     }
                 }
             }
-            if let Ok(mut stmt) = conn.prepare("SELECT comment_hash FROM hides") {
-                if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                    let mut set = store.hidden.lock().expect("hidden");
-                    for row in rows.flatten() {
-                        if let Some(h) = parse_hash32(&row) {
-                            set.insert(h);
-                        }
+            if let Ok(mut stmt) = conn.prepare("SELECT comment_hash FROM hides")
+                && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+            {
+                let mut set = store.hidden.lock_safe();
+                for row in rows.flatten() {
+                    if let Some(h) = parse_hash32(&row) {
+                        set.insert(h);
                     }
                 }
             }
@@ -278,17 +284,12 @@ impl CommentStore {
         }
         let hash = comment_hash(c);
         let blob = postcard::to_allocvec(c)?;
-        let conn = self.conn.lock().expect("comments lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "INSERT OR IGNORE INTO comments(hash, video_id, body, blob) VALUES (?1,?2,?3,?4)",
-            rusqlite::params![
-                hex::encode(hash),
-                c.video_id,
-                c.body,
-                blob
-            ],
+            rusqlite::params![hex::encode(hash), c.video_id, c.body, blob],
         )?;
-        info!(
+        sim_info!(
             "sim_event comment_post video={} hash={}",
             c.video_id,
             hex::encode(hash)
@@ -302,17 +303,14 @@ impl CommentStore {
         }
         let blob = postcard::to_allocvec(t)?;
         {
-            let conn = self.conn.lock().expect("comments lock");
+            let conn = self.conn.lock_safe();
             conn.execute(
                 "INSERT OR REPLACE INTO hides(comment_hash, blob) VALUES (?1,?2)",
                 rusqlite::params![hex::encode(t.comment_hash), blob],
             )?;
         }
-        self.hidden
-            .lock()
-            .expect("hidden")
-            .insert(t.comment_hash);
-        info!(
+        self.hidden.lock_safe().insert(t.comment_hash);
+        sim_info!(
             "sim_event comment_hide hash={}",
             hex::encode(t.comment_hash)
         );
@@ -320,7 +318,7 @@ impl CommentStore {
     }
 
     pub fn add_spam(&self, comment_hash: [u8; 32], weight: f64) -> f64 {
-        let mut map = self.spam_weights.lock().expect("spam");
+        let mut map = self.spam_weights.lock_safe();
         let e = map.entry(comment_hash).or_insert(0.0);
         *e += weight;
         *e
@@ -332,7 +330,7 @@ impl CommentStore {
         }
         let blob = postcard::to_allocvec(s)?;
         {
-            let conn = self.conn.lock().expect("comments lock");
+            let conn = self.conn.lock_safe();
             conn.execute(
                 "INSERT OR REPLACE INTO spam_votes(comment_hash, reporter, weight, blob) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![
@@ -354,16 +352,13 @@ impl CommentStore {
             // Persist hide without re-verify of hide payload (spam-driven).
             let blob = postcard::to_allocvec(&t)?;
             {
-                let conn = self.conn.lock().expect("comments lock");
+                let conn = self.conn.lock_safe();
                 conn.execute(
                     "INSERT OR REPLACE INTO hides(comment_hash, blob) VALUES (?1,?2)",
                     rusqlite::params![hex::encode(t.comment_hash), blob],
                 )?;
             }
-            self.hidden
-                .lock()
-                .expect("hidden")
-                .insert(s.comment_hash);
+            self.hidden.lock_safe().insert(s.comment_hash);
         }
         Ok(total)
     }
@@ -373,7 +368,7 @@ impl CommentStore {
             bail!("bad upvote sig");
         }
         let blob = postcard::to_allocvec(u)?;
-        let conn = self.conn.lock().expect("comments lock");
+        let conn = self.conn.lock_safe();
         conn.execute(
             "INSERT OR REPLACE INTO upvotes(comment_hash, voter, weight, blob) VALUES (?1,?2,?3,?4)",
             rusqlite::params![
@@ -383,15 +378,14 @@ impl CommentStore {
                 blob
             ],
         )?;
-        let mut stmt = conn.prepare(
-            "SELECT COALESCE(SUM(weight), 0) FROM upvotes WHERE comment_hash = ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT COALESCE(SUM(weight), 0) FROM upvotes WHERE comment_hash = ?1")?;
         let sum: f64 = stmt.query_row([hex::encode(u.comment_hash)], |row| row.get(0))?;
         Ok(sum)
     }
 
     pub fn upvote_sum(&self, comment_hash: &[u8; 32]) -> f64 {
-        let conn = self.conn.lock().expect("comments lock");
+        let conn = self.conn.lock_safe();
         conn.query_row(
             "SELECT COALESCE(SUM(weight), 0) FROM upvotes WHERE comment_hash = ?1",
             [hex::encode(*comment_hash)],
@@ -401,20 +395,19 @@ impl CommentStore {
     }
 
     pub fn is_hidden(&self, hash: &[u8; 32]) -> bool {
-        self.hidden.lock().expect("hidden").contains(hash)
+        self.hidden.lock_safe().contains(hash)
     }
 
     pub fn spam_weight(&self, hash: &[u8; 32]) -> f64 {
         self.spam_weights
-            .lock()
-            .expect("spam")
+            .lock_safe()
             .get(hash)
             .copied()
             .unwrap_or(0.0)
     }
 
     pub fn list_for_video(&self, video_id: &str) -> Result<(Vec<Comment>, Vec<HideTombstone>)> {
-        let conn = self.conn.lock().expect("comments lock");
+        let conn = self.conn.lock_safe();
         let mut stmt = conn.prepare("SELECT blob FROM comments WHERE video_id = ?1")?;
         let rows = stmt.query_map([video_id], |row| row.get::<_, Vec<u8>>(0))?;
         let mut comments = Vec::new();
@@ -434,22 +427,6 @@ impl CommentStore {
             }
         }
         Ok((comments, hides))
-    }
-}
-
-mod hex {
-    pub fn encode(bytes: [u8; 32]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    pub fn decode(s: &str) -> Result<Vec<u8>, ()> {
-        if s.len() % 2 != 0 {
-            return Err(());
-        }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
-            .collect()
     }
 }
 
@@ -534,11 +511,11 @@ async fn handle_msg(
             }
             // Brigader-style spam: no reciprocity/micropoW and body starts with SPAM
             if c.body.starts_with("SPAM") && !has_reciprocity && !micropow_ok {
-                info!("sim_event comment_spam_blocked peer={peer}");
+                sim_info!("sim_event comment_spam_blocked peer={peer}");
                 bail!("spam blocked");
             }
             if c.body.starts_with("SPAM") && !has_reciprocity {
-                info!("sim_event comment_spam_blocked peer={peer}");
+                sim_info!("sim_event comment_spam_blocked peer={peer}");
                 bail!("spam blocked");
             }
             proto.store.insert_comment(&c)?;
@@ -551,7 +528,7 @@ async fn handle_msg(
         CommentMsg::Spam(s) => {
             let w = proto.store.record_spam(&s).unwrap_or(0.0);
             if w >= SPAM_WEIGHT_THRESHOLD {
-                info!(
+                sim_info!(
                     "sim_event comment_spam_blocked hash={}",
                     hex::encode(s.comment_hash)
                 );
@@ -569,7 +546,8 @@ async fn handle_msg(
                 .into_iter()
                 .filter(|c| {
                     let h = comment_hash(c);
-                    !proto.store.is_hidden(&h) && proto.store.spam_weight(&h) < SPAM_WEIGHT_THRESHOLD
+                    !proto.store.is_hidden(&h)
+                        && proto.store.spam_weight(&h) < SPAM_WEIGHT_THRESHOLD
                 })
                 .collect();
             pow::write_msg(send, &CommentMsg::SyncReply { comments, hides }).await?;
@@ -594,11 +572,7 @@ fn leading_zero_bits(bytes: &[u8]) -> u32 {
     n
 }
 
-pub async fn send_comment(
-    endpoint: &Endpoint,
-    peer: EndpointAddr,
-    msg: CommentMsg,
-) -> Result<()> {
+pub async fn send_comment(endpoint: &Endpoint, peer: EndpointAddr, msg: CommentMsg) -> Result<()> {
     let conn = endpoint
         .connect(peer, COMMENTS_ALPN)
         .await

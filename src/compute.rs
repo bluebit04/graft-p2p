@@ -5,27 +5,27 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use iroh::{
+    Endpoint, EndpointAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr,
 };
-use bytes::Bytes;
-use iroh_blobs::{store::fs::FsStore, Hash};
+use iroh_blobs::{Hash, store::fs::FsStore};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
+    escrow::{self, EscrowShare},
     manifest::{
-        self, encrypt_segment, random_nonce_seed, random_video_key, segment_nonce, sign_capsule,
-        escrow_commitment, ContentKind, KeyCapsule, CIPHER_XCHACHA,
+        self, CIPHER_XCHACHA, ContentKind, KeyCapsule, encrypt_segment, random_nonce_seed,
+        segment_nonce, sign_capsule,
     },
     reciprocity::ReciprocityLedger,
     storage::BlobStorage,
-    vanguard::{split_secret, ShamirShare, DEFAULT_THRESHOLD, DEFAULT_VANGUARD_N},
 };
 use iroh::SecretKey;
 
@@ -73,16 +73,19 @@ pub struct PublishMeta {
     pub tags: Vec<String>,
 }
 
-/// Result of encrypted HLS import (shares for Vanguard escrow).
+/// Result of encrypted HLS import. The content key is not part of the result:
+/// once sealed, only the escrow `shares` (one per capsule holder) remain.
 #[derive(Debug, Clone)]
 pub struct EncryptedHlsResult {
     pub manifest_hash: [u8; 32],
     pub segments: Vec<SegmentInfo>,
     pub total_bytes: u64,
     pub video_id: String,
-    pub video_key: [u8; 32],
     pub capsule_hash: [u8; 32],
-    pub shares: Vec<ShamirShare>,
+    /// Signed capsule (also stored as a blob at `capsule_hash`).
+    pub capsule: Option<KeyCapsule>,
+    /// `shares[i]` belongs to `capsule.holders[i]`.
+    pub shares: Vec<EscrowShare>,
     pub title: String,
     pub thumbnail_hash: Option<String>,
     pub duration_secs: f64,
@@ -151,7 +154,7 @@ async fn handle_job(
 ) -> Result<ComputeReply> {
     let msg: ComputeMsg = read_msg(recv).await.context("decode compute msg")?;
     if proto.leech {
-        info!("sim_event leech_refuse_compute peer={peer_id}");
+        sim_info!("sim_event leech_refuse_compute peer={peer_id}");
         return Ok(ComputeReply {
             ok: false,
             manifest_hash: None,
@@ -189,7 +192,7 @@ async fn handle_job(
             proto
                 .ledger
                 .record_compute_served(&peer_id, enc.total_bytes)?;
-            info!(
+            sim_info!(
                 "sim_event transcode_job ok segments={} bytes={} peer={peer_id} manifest={}",
                 enc.segments.len(),
                 enc.total_bytes,
@@ -211,13 +214,7 @@ async fn handle_job(
             let mut pulled = Vec::new();
             for bytes in &hashes {
                 let hash = Hash::from_bytes(*bytes);
-                fetch_into_store(
-                    &proto.endpoint,
-                    &proto.storage,
-                    hash,
-                    provider.clone(),
-                )
-                .await?;
+                fetch_into_store(&proto.endpoint, &proto.storage, hash, provider.clone()).await?;
                 let size = proto.storage.pinned_size(hash)?.unwrap_or(0);
                 pulled.push(SegmentInfo {
                     name: hash.to_hex(),
@@ -226,7 +223,7 @@ async fn handle_job(
                     duration: 0.0,
                 });
             }
-            info!(
+            sim_info!(
                 "sim_event pull_job ok hashes={} peer={peer_id}",
                 pulled.len()
             );
@@ -266,7 +263,7 @@ pub async fn transcode_local_encrypted(
     work_dir: &Path,
     video_hash: Hash,
     creator: &SecretKey,
-    n_vanguards: usize,
+    holders: &[[u8; 32]],
     threshold: usize,
     meta: PublishMeta,
 ) -> Result<EncryptedHlsResult> {
@@ -281,7 +278,7 @@ pub async fn transcode_local_encrypted(
         &input,
         Some(EncryptOpts {
             creator,
-            n_vanguards,
+            holders,
             threshold,
         }),
         meta,
@@ -395,7 +392,7 @@ pub async fn seal_remote_transcode(
     video_hash: Hash,
     remote: RemoteTranscodeOutput,
     creator: &SecretKey,
-    n_vanguards: usize,
+    holders: &[[u8; 32]],
     threshold: usize,
     meta: PublishMeta,
 ) -> Result<EncryptedHlsResult> {
@@ -414,7 +411,7 @@ pub async fn seal_remote_transcode(
             remote.thumbnail_plain.clone(),
             Some(EncryptOpts {
                 creator,
-                n_vanguards,
+                holders,
                 threshold,
             }),
             meta,
@@ -428,7 +425,8 @@ pub async fn seal_remote_transcode(
 
 struct EncryptOpts<'a> {
     creator: &'a SecretKey,
-    n_vanguards: usize,
+    /// Escrow holders; share `i` goes to `holders[i - 1]`.
+    holders: &'a [[u8; 32]],
     threshold: usize,
 }
 
@@ -634,7 +632,9 @@ fn vaapi_device() -> Option<String> {
 async fn probe_hw_encoder() -> Option<HwEncoder> {
     // Operator override: `GRAFT_HW_ENCODER=none|nvenc|vaapi|auto` (default auto).
     // `none` makes this node refuse/offload heavy jobs even if it has a GPU.
-    let want = std::env::var("GRAFT_HW_ENCODER").unwrap_or_default().to_lowercase();
+    let want = std::env::var("GRAFT_HW_ENCODER")
+        .unwrap_or_default()
+        .to_lowercase();
     if want == "none" {
         info!("GRAFT_HW_ENCODER=none: hardware encoding disabled");
         return None;
@@ -652,13 +652,13 @@ async fn probe_hw_encoder() -> Option<HwEncoder> {
         info!("hardware encoder: h264_nvenc");
         return Some(HwEncoder::Nvenc);
     }
-    if allow_vaapi && listed.contains("h264_vaapi") {
-        if let Some(dev) = vaapi_device() {
-            if try_hw_encode(HwEncoder::Vaapi, Some(&dev)).await {
-                info!("hardware encoder: h264_vaapi ({dev})");
-                return Some(HwEncoder::Vaapi);
-            }
-        }
+    if allow_vaapi
+        && listed.contains("h264_vaapi")
+        && let Some(dev) = vaapi_device()
+        && try_hw_encode(HwEncoder::Vaapi, Some(&dev)).await
+    {
+        info!("hardware encoder: h264_vaapi ({dev})");
+        return Some(HwEncoder::Vaapi);
     }
     info!("no usable hardware H.264 encoder (heavy transcodes need a GPU peer)");
     None
@@ -684,7 +684,13 @@ async fn try_hw_encode(enc: HwEncoder, vaapi_dev: Option<&str>) -> bool {
             "h264_vaapi".into(),
         ]),
     }
-    args.extend(["-frames:v".into(), "1".into(), "-f".into(), "null".into(), "-".into()]);
+    args.extend([
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]);
     let run = tokio::process::Command::new("ffmpeg")
         .args(&args)
         .kill_on_drop(true)
@@ -840,9 +846,10 @@ fn clear_hls_outputs(job_dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(job_dir) {
         for e in rd.flatten() {
             let p = e.path();
-            let is_out = p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
-                x.eq_ignore_ascii_case("ts") || x.eq_ignore_ascii_case("m3u8")
-            });
+            let is_out = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("ts") || x.eq_ignore_ascii_case("m3u8"));
             if is_out {
                 let _ = std::fs::remove_file(p);
             }
@@ -932,9 +939,29 @@ async fn seal_hls_job_dir(
         .collect();
     entries.sort();
 
-    let video_key = random_video_key();
+    // The content key only ever exists as a Feldman-dealt secret; it lives in
+    // this function's stack frame until the shares are produced and then drops.
+    let dealing = match &encrypt {
+        Some(opts) => {
+            if opts.holders.is_empty() {
+                bail!("encrypted publish needs at least one escrow holder");
+            }
+            let t = opts.threshold.clamp(1, opts.holders.len());
+            Some(escrow::deal(opts.holders.len(), t)?)
+        }
+        None => None,
+    };
+    let video_key: [u8; 32] = match &dealing {
+        Some(d) => d.content_key,
+        None => rand::random(),
+    };
     let nonce_seed = random_nonce_seed();
-    let video_id = manifest::video_id_from_key(&video_key);
+    let video_id = match (&dealing, &encrypt) {
+        (Some(d), Some(o)) => {
+            manifest::video_id_for_escrow(o.creator.public().as_bytes(), &d.commitments)
+        }
+        _ => manifest::video_id_from_key(&video_key),
+    };
     let mut segment_nonces = Vec::new();
     let do_encrypt = encrypt.is_some();
 
@@ -975,47 +1002,37 @@ async fn seal_hls_job_dir(
 
     let creator_pubkey = encrypt
         .as_ref()
-        .map(|o| {
-            o.creator
-                .public()
-                .as_bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        })
+        .map(|o| hex::encode(o.creator.public().as_bytes()))
         .unwrap_or_default();
 
-    let (shares, capsule_hash, escrow) = if let Some(opts) = &encrypt {
-        let n = opts.n_vanguards.max(1);
-        let t = opts.threshold.clamp(1, n).max(1);
-        let _ = (DEFAULT_VANGUARD_N, DEFAULT_THRESHOLD);
-        let shares = split_secret(&video_key, n, t)?;
-        let share_blobs: Vec<Vec<u8>> = shares
-            .iter()
-            .map(|s| postcard::to_allocvec(s).unwrap_or_default())
-            .collect();
-        let refs: Vec<&[u8]> = share_blobs.iter().map(|b| b.as_slice()).collect();
-        let escrow = escrow_commitment(&refs);
-        let capsule = sign_capsule(
-            opts.creator,
-            KeyCapsule {
-                video_id: video_id.clone(),
-                creator_pubkey: *opts.creator.public().as_bytes(),
-                seq: 0,
-                cipher: CIPHER_XCHACHA.into(),
-                nonce_seed,
-                segment_nonces: segment_nonces.clone(),
-                escrow_commitment: escrow,
-                creator_sig: Vec::new(),
-            },
-        );
-        let capsule_bytes = serde_json::to_vec(&capsule).context("serialize capsule")?;
-        total_bytes = total_bytes.saturating_add(capsule_bytes.len() as u64);
-        let capsule_hash = storage.import_bytes(&capsule_bytes).await?;
-        (shares, *capsule_hash.as_bytes(), Some(capsule_hash.to_hex()))
-    } else {
-        (Vec::new(), [0u8; 32], None)
-    };
+    let (shares, capsule_hash, capsule_hex, capsule_out) =
+        if let (Some(opts), Some(dealing)) = (&encrypt, dealing) {
+            let capsule = sign_capsule(
+                opts.creator,
+                KeyCapsule {
+                    video_id: video_id.clone(),
+                    creator_pubkey: *opts.creator.public().as_bytes(),
+                    seq: 0,
+                    cipher: CIPHER_XCHACHA.into(),
+                    nonce_seed,
+                    segment_nonces: segment_nonces.clone(),
+                    escrow_commitments: dealing.commitments.clone(),
+                    holders: opts.holders.to_vec(),
+                    creator_sig: Vec::new(),
+                },
+            );
+            let capsule_bytes = serde_json::to_vec(&capsule).context("serialize capsule")?;
+            total_bytes = total_bytes.saturating_add(capsule_bytes.len() as u64);
+            let capsule_hash = storage.import_bytes(&capsule_bytes).await?;
+            (
+                dealing.shares,
+                *capsule_hash.as_bytes(),
+                Some(capsule_hash.to_hex()),
+                Some(capsule),
+            )
+        } else {
+            (Vec::new(), [0u8; 32], None, None)
+        };
 
     // Optional poster frame (first frame), encrypted like a segment when encrypting.
     let mut thumbnail_hash = None;
@@ -1059,7 +1076,7 @@ async fn seal_hls_job_dir(
             })
             .collect(),
         video_id: video_id.clone(),
-        key_capsule_hash: escrow,
+        key_capsule_hash: capsule_hex,
         encrypted: do_encrypt,
         kind: ContentKind::VideoHls,
         title: title.clone(),
@@ -1069,7 +1086,6 @@ async fn seal_hls_job_dir(
         duration_secs: Some(duration_secs),
         created_at_ms: manifest::now_ms(),
         creator_pubkey,
-        lease_key: do_encrypt.then_some(video_key),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).context("serialize manifest")?;
     total_bytes = total_bytes.saturating_add(manifest_bytes.len() as u64);
@@ -1079,8 +1095,8 @@ async fn seal_hls_job_dir(
         segments,
         total_bytes,
         video_id,
-        video_key,
         capsule_hash,
+        capsule: capsule_out,
         shares,
         title,
         thumbnail_hash,
@@ -1114,11 +1130,7 @@ pub async fn fetch_into_store(
 }
 
 /// Dial a peer and run a compute RPC.
-pub async fn rpc(
-    endpoint: &Endpoint,
-    peer: EndpointAddr,
-    msg: ComputeMsg,
-) -> Result<ComputeReply> {
+pub async fn rpc(endpoint: &Endpoint, peer: EndpointAddr, msg: ComputeMsg) -> Result<ComputeReply> {
     let conn = endpoint
         .connect(peer, COMPUTE_ALPN)
         .await
@@ -1296,7 +1308,15 @@ mod tests {
 
     #[test]
     fn ffmpeg_args_match_plan() {
-        let args = |plan| ffmpeg_hls_args(plan, "in.mp4", "seg%03d.ts", "index.m3u8", Some("/dev/dri/renderD128"));
+        let args = |plan| {
+            ffmpeg_hls_args(
+                plan,
+                "in.mp4",
+                "seg%03d.ts",
+                "index.m3u8",
+                Some("/dev/dri/renderD128"),
+            )
+        };
         let has = |a: &[String], x: &str| a.iter().any(|v| v == x);
 
         let nv = args(EncodePlan::Hw(HwEncoder::Nvenc));
@@ -1344,11 +1364,29 @@ mod tests {
         let light = dir.join("light.mp4");
         let heavy = dir.join("heavy.mp4");
         assert!(
-            ffmpeg_ok(&["-f", "lavfi", "-i", "testsrc2=s=160x120:r=5:d=4", "-c:v", "mpeg4", light.to_str().unwrap()]).await,
+            ffmpeg_ok(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=5:d=4",
+                "-c:v",
+                "mpeg4",
+                light.to_str().unwrap()
+            ])
+            .await,
             "ffmpeg needed for this test"
         );
         assert!(
-            ffmpeg_ok(&["-f", "lavfi", "-i", "testsrc2=s=160x120:r=5:d=130", "-c:v", "mpeg4", heavy.to_str().unwrap()]).await
+            ffmpeg_ok(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=5:d=130",
+                "-c:v",
+                "mpeg4",
+                heavy.to_str().unwrap()
+            ])
+            .await
         );
 
         let storage = BlobStorage::open(&dir.join("store"), 512).await.unwrap();
@@ -1356,14 +1394,37 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let key = SecretKey::generate();
 
-        let light_hash = storage.import_bytes(&std::fs::read(&light).unwrap()).await.unwrap();
-        let enc = transcode_local_encrypted(&storage, &work, light_hash, &key, 3, 2, PublishMeta::default())
+        let light_hash = storage
+            .import_bytes(&std::fs::read(&light).unwrap())
             .await
-            .expect("light publish");
+            .unwrap();
+        let enc = transcode_local_encrypted(
+            &storage,
+            &work,
+            light_hash,
+            &key,
+            &[[1u8; 32], [2u8; 32], [3u8; 32]],
+            2,
+            PublishMeta::default(),
+        )
+        .await
+        .expect("light publish");
         assert!(!enc.segments.is_empty());
 
-        let heavy_hash = storage.import_bytes(&std::fs::read(&heavy).unwrap()).await.unwrap();
-        let res = transcode_local_encrypted(&storage, &work, heavy_hash, &key, 3, 2, PublishMeta::default()).await;
+        let heavy_hash = storage
+            .import_bytes(&std::fs::read(&heavy).unwrap())
+            .await
+            .unwrap();
+        let res = transcode_local_encrypted(
+            &storage,
+            &work,
+            heavy_hash,
+            &key,
+            &[[1u8; 32], [2u8; 32], [3u8; 32]],
+            2,
+            PublishMeta::default(),
+        )
+        .await;
         match detect_video_encoder().await {
             None => {
                 let err = res.expect_err("heavy must be refused without HW");

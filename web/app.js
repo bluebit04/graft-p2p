@@ -6,6 +6,17 @@
   const pillPeers = document.getElementById("pill-peers");
   const pillRatio = document.getElementById("pill-ratio");
 
+  // Control token: open the page once with ?token=<contents of data-dir/control.token>.
+  // It is kept in sessionStorage and stripped from the address bar.
+  const qs = new URLSearchParams(location.search);
+  if (qs.get("token")) {
+    sessionStorage.setItem("graft_token", qs.get("token"));
+    history.replaceState(null, "", location.pathname + location.hash);
+  }
+  const token = () => sessionStorage.getItem("graft_token") || "";
+  // Players and <img> cannot send our bearer header, so media URLs carry it.
+  const media = (path) => `${path}?token=${encodeURIComponent(token())}`;
+
   let feedKind = "all";
   let nodeCache = null;
   let activeHls = null;
@@ -50,7 +61,10 @@
   }
 
   async function api(path, opts) {
-    const res = await fetch(path, opts);
+    const res = await fetch(path, {
+      ...opts,
+      headers: { ...((opts && opts.headers) || {}), Authorization: `Bearer ${token()}` },
+    });
     const text = await res.text();
     let data;
     try {
@@ -122,7 +136,7 @@
           img.className = "thumb";
           img.alt = "";
           img.loading = "lazy";
-          img.src = `/graft/${item.id}/thumb.jpg`;
+          img.src = media(`/graft/${item.id}/thumb.jpg`);
           img.onerror = () => img.remove();
           art.appendChild(img);
         }
@@ -222,7 +236,7 @@
       const kind = item.type || item.kind;
       const poster =
         item.thumbnail_hash && kind === "video"
-          ? `/graft/${item.id}/thumb.jpg`
+          ? media(`/graft/${item.id}/thumb.jpg`)
           : "";
       app.innerHTML = `
         <section class="watch-shell">
@@ -314,7 +328,7 @@
           statusEl.classList.toggle("err", !!isErr);
         };
         const hideCover = () => cover.classList.add("hidden");
-        const src = `/graft/${item.id}/playlist.m3u8`;
+        const src = media(`/graft/${item.id}/playlist.m3u8`);
 
         if (activeHls) {
           try {

@@ -5,19 +5,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::sync::MutexExt;
 use anyhow::{Context, Result};
 use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointAddr, EndpointId,
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::pow::{read_msg, write_msg};
 use crate::p2p::PeerTicketInfo;
+use crate::pow::{read_msg, write_msg};
 use crate::reciprocity::ReciprocityLedger;
 
 pub const PEX_ALPN: &[u8] = b"/graft/pex/1";
@@ -127,10 +128,10 @@ impl ProtocolHandler for PexProtocol {
             }
         };
         let peers = {
-            let addrs = self.peer_addrs.lock().expect("peer_addrs lock");
-            let nats = self.peer_nats.lock().expect("peer_nats lock");
-            let regions = self.peer_regions.lock().expect("peer_regions lock");
-            let priority = self.priority_audit.lock().expect("priority_audit lock");
+            let addrs = self.peer_addrs.lock_safe();
+            let nats = self.peer_nats.lock_safe();
+            let regions = self.peer_regions.lock_safe();
+            let priority = self.priority_audit.lock_safe();
             sample_pex_peers(
                 &addrs,
                 &nats,

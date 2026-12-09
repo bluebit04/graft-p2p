@@ -26,6 +26,7 @@ interface AppModel {
   library: LibrarySnapshot | null;
   settings: DesktopSettings | null;
   gateway: string;
+  gatewayToken: string;
   player: PlayerStats | null;
   hud: boolean;
   studioPath: string;
@@ -52,6 +53,7 @@ const state: AppModel = {
   library: null,
   settings: null,
   gateway: "http://127.0.0.1:7101",
+  gatewayToken: "",
   player: null,
   hud: true,
   studioPath: "",
@@ -81,10 +83,20 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+/** Loopback media URL; players and <img> cannot send our bearer header. */
+function mediaUrl(path: string): string {
+  return `${state.gateway}${path}?token=${encodeURIComponent(state.gatewayToken)}`;
+}
+
+async function refreshGateway() {
+  state.gateway = await api.gatewayBase();
+  state.gatewayToken = await api.gatewayToken();
+}
+
 async function refreshNode() {
   try {
     state.node = await api.getNode();
-    state.gateway = await api.gatewayBase();
+    await refreshGateway();
   } catch (e) {
     state.error = String(e);
   }
@@ -105,7 +117,7 @@ async function openWatch(id: string) {
   state.watchId = id;
   try {
     state.item = await api.getItem(id);
-    const url = `${state.gateway}/graft/${id}/playlist.m3u8`;
+    const url = mediaUrl(`/graft/${id}/playlist.m3u8`);
     try {
       await api.playerAttachWindow();
     } catch {
@@ -219,7 +231,7 @@ function renderFeed(): string {
   return `<div class="feed-grid">${state.feed
     .map((item) => {
       const thumb = item.thumbnail_hash
-        ? `${state.gateway}/graft/${item.id}/thumb.jpg`
+        ? mediaUrl(`/graft/${item.id}/thumb.jpg`)
         : "";
       return `<article class="card" data-open="${esc(item.id)}">
         <div class="thumb">
@@ -798,7 +810,7 @@ function bind() {
       state.settingsMsg = "Restarting node…";
       render();
       await api.restartSidecar();
-      state.gateway = await api.gatewayBase();
+      await refreshGateway();
       state.settingsMsg = "Node restarted";
       state.error = "";
       if (state.route === "node" || state.route === "settings") await refreshNode();
@@ -882,7 +894,7 @@ function bind() {
         state.studioMsg = "";
         try {
           await api.restartSidecar();
-          state.gateway = await api.gatewayBase();
+          await refreshGateway();
           state.settingsMsg = "Settings saved; node restarted";
           state.error = "";
         } catch (e) {
@@ -949,7 +961,7 @@ async function boot() {
   root = document.querySelector("#app")!;
   try {
     state.settings = await api.getSettings();
-    state.gateway = await api.gatewayBase();
+    await refreshGateway();
   } catch {
     /* web preview without tauri */
   }

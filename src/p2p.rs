@@ -7,43 +7,47 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Context, Result};
+use crate::sync::MutexExt;
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
     address_lookup::memory::MemoryLookup,
-    endpoint::{presets, PortmapperConfig},
+    endpoint::{PortmapperConfig, presets},
     protocol::Router,
-    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
 };
 use iroh_blobs::{
+    BlobsProtocol, Hash,
     provider::events::{
         AbortReason, ConnectMode, EventMask, EventSender, ProviderMessage, RequestMode,
         RequestUpdate,
     },
     store::fs::FsStore,
-    BlobsProtocol, Hash,
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use tracing::{info, warn};
 
 use crate::{
-    audit::{self, AuditProtocol, AUDIT_ALPN},
-    comments::{CommentStore, CommentsProtocol, COMMENTS_ALPN},
-    compute::{self, ComputeMsg, ComputeProtocol, ComputeReply, COMPUTE_ALPN},
+    audit::{self, AUDIT_ALPN, AuditOutcome, AuditProtocol, Counters},
+    comments::{COMMENTS_ALPN, CommentStore, CommentsProtocol},
+    compute::{self, COMPUTE_ALPN, ComputeMsg, ComputeProtocol, ComputeReply},
+    lease::{self, HolderDirectory, LEASE_ALPN, LeaseProtocol},
     moderation::{self, SharedFlags},
-    pex::{self, PexProtocol, PEX_ALPN},
-    pow::{self, IdentityProtocol, PowConfig, ID_ALPN},
+    pex::{self, PEX_ALPN, PexProtocol},
+    pow::{self, ID_ALPN, IdentityProtocol, PowConfig, PowHasher},
     reciprocity::{PeerLedgerStatus, ReciprocityLedger},
-    relay::{self, RelayProtocol, RELAY_ALPN},
+    relay::{self, RELAY_ALPN, RelayProtocol},
+    reputation::{FlowReport, MAX_REPORTS, ReputationView},
     storage::{BlobStorage, PinInfo},
-    vanguard::{self, SharedVanguard, DEFAULT_THRESHOLD},
-    whisper::{self, WhisperProtocol, WHISPER_ALPN},
+    vanguard::{self, DEFAULT_THRESHOLD, SharedVanguard},
+    whisper::{self, WHISPER_ALPN, WhisperProtocol},
 };
 
 /// Local / peer NAT class.
@@ -98,6 +102,11 @@ impl GraftRelayMode {
 
 /// How many distinct peer holders we want for HLS artifacts (excluding origin pin).
 pub const REPLICATION_FACTOR: usize = 2;
+/// Peers a fresh content announce is pushed to directly.
+const ANNOUNCE_FANOUT: usize = 64;
+/// Extra attempts an inconclusive audit gets before the peer is contained.
+const AUDIT_REVERIFY: u32 = 2;
+const ANNOUNCE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime configuration for a graft node.
 #[derive(Debug, Clone)]
@@ -110,22 +119,22 @@ pub struct NodeConfig {
     pub advertise: IpAddr,
     /// Keep traffic on direct dials only (no public relays / portmapper).
     pub no_relay: bool,
+    /// Optional self-hosted iroh relay base URL (e.g. https://relay.example:443).
+    pub iroh_relay_url: Option<String>,
     pub data_dir: PathBuf,
     pub quota_mb: u64,
     pub max_debt_bytes: u64,
     pub peers: Vec<String>,
-    /// Always refuse blob GET and compute jobs (adversarial consumer).
-    pub leech: bool,
-    /// Periodically zero pinned `.data` files so audits see digest mismatches.
-    pub corruptor: bool,
-    /// Sybil-leech: leech + refuse audits; cycles identity after enough rejects.
-    pub sybil_leech: bool,
+    /// Simulation-only adversarial roles (zero-sized unless built with `sim`).
+    pub adversary: crate::adversary::Adversary,
     /// Require push+audit onboarding before serving brand-new peers.
     pub work_first: bool,
     /// Static PoW leading-zero bits (BLAKE3(NodeId)).
     pub pow_c1: u32,
     /// Dynamic PoW leading-zero bits (BLAKE3(NodeId||nonce)).
     pub pow_c2: u32,
+    /// Dynamic PoW hasher name (`blake3` or `argon2id`).
+    pub pow_hasher: String,
     pub nat: NatKind,
     pub relay_mode: GraftRelayMode,
     /// Dedicated external relay HTTP base (discover ticket from /status).
@@ -136,8 +145,6 @@ pub struct NodeConfig {
     pub vanguard: bool,
     pub vanguard_threshold: usize,
     pub flag_threshold: f64,
-    pub bad_uploader: bool,
-    pub brigader: bool,
     /// Geographic region label (na-east, …).
     pub region: String,
     pub http_listen: String,
@@ -185,6 +192,9 @@ pub struct NodeStatus {
     pub vanguard_tickets: Vec<String>,
     #[serde(default)]
     pub region: String,
+    /// Named event counters (audit outcomes, onboarding results, responder reasons).
+    #[serde(default)]
+    pub counters: std::collections::BTreeMap<String, u64>,
 }
 
 /// Playable library entry for the gateway catalog.
@@ -328,8 +338,11 @@ pub struct FetchResult {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditResult {
     pub passed: bool,
-    /// `"pass" | "mismatch" | "timeout"`.
+    /// `AuditOutcome::as_str()`: `pass | mismatch | missing_blob | unreadable | refused |
+    /// offline | indeterminate`.
     pub outcome: String,
+    /// The responder's stated reason, when it answered at all.
+    pub reason: Option<String>,
     pub peer_id: String,
     pub hash: String,
     pub offset: u64,
@@ -379,9 +392,8 @@ pub struct Node {
     http_port: u16,
     quic_port: u16,
     max_debt_bytes: u64,
-    leech: bool,
-    corruptor: bool,
-    sybil_leech: bool,
+    adversary: crate::adversary::Adversary,
+    counters: Arc<Counters>,
     work_first: bool,
     onboard_inflight: Arc<Mutex<HashSet<EndpointId>>>,
     onboard_tx: tokio::sync::mpsc::UnboundedSender<EndpointId>,
@@ -395,8 +407,6 @@ pub struct Node {
     flags: SharedFlags,
     comments: Arc<CommentStore>,
     is_vanguard: bool,
-    bad_uploader: bool,
-    brigader: bool,
     /// Known vanguard endpoint tickets for escrow / lease.
     vanguard_tickets: Arc<Mutex<Vec<EndpointAddr>>>,
     region: String,
@@ -408,6 +418,14 @@ pub struct Node {
     unpinned: Arc<Mutex<HashSet<String>>>,
     /// When true, refuse outbound blob GETs (tray Pause Seeding).
     seeding_paused: Arc<AtomicBool>,
+    /// In-memory content keys keyed by video id, valid until the lease expiry
+    /// (ms since epoch). Never persisted.
+    key_cache: Arc<Mutex<HashMap<String, ([u8; 32], u64)>>>,
+    /// Serializes lease acquisition so a burst of segment requests asks the
+    /// holders once.
+    key_fetch: tokio::sync::Mutex<()>,
+    /// Subjective BarterCast graph (local ledger + gossip).
+    reputation: Arc<Mutex<ReputationView>>,
 }
 
 impl Node {
@@ -418,8 +436,9 @@ impl Node {
         let work_dir = config.data_dir.join("compute");
         std::fs::create_dir_all(&work_dir)?;
 
+        let hasher = PowHasher::parse(&config.pow_hasher).unwrap_or(PowHasher::Blake3);
         let (secret_key, pow) =
-            PowConfig::load(&config.data_dir, config.pow_c1, config.pow_c2)?;
+            PowConfig::load(&config.data_dir, config.pow_c1, config.pow_c2, hasher)?;
         let storage = Arc::new(BlobStorage::open(&config.data_dir, config.quota_mb).await?);
         let ledger = Arc::new(ReciprocityLedger::open(&config.data_dir)?);
         let known_peers = Arc::new(Mutex::new(BTreeSet::new()));
@@ -427,25 +446,25 @@ impl Node {
         let priority_audit = Arc::new(Mutex::new(HashSet::new()));
         let recent_timeout = Arc::new(Mutex::new(HashSet::new()));
         let onboard_inflight = Arc::new(Mutex::new(HashSet::new()));
-        let peer_nats: Arc<Mutex<HashMap<EndpointId, bool>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let peer_nats: Arc<Mutex<HashMap<EndpointId, bool>>> = Arc::new(Mutex::new(HashMap::new()));
         let peer_regions: Arc<Mutex<HashMap<EndpointId, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let peer_rtt_ms: Arc<Mutex<HashMap<EndpointId, f64>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let external_relay: Arc<Mutex<Option<EndpointAddr>>> =
-            Arc::new(Mutex::new(None));
+        let external_relay: Arc<Mutex<Option<EndpointAddr>>> = Arc::new(Mutex::new(None));
         let vanguard = vanguard::new_shared(config.vanguard, config.vanguard_threshold);
         let flags = moderation::new_shared(config.flag_threshold);
         let comments = Arc::new(CommentStore::open(&config.data_dir)?);
-        let vanguard_tickets: Arc<Mutex<Vec<EndpointAddr>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let refuse_serve =
-            config.leech || config.sybil_leech || config.relay_server_only;
+        let vanguard_tickets: Arc<Mutex<Vec<EndpointAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let refuse_serve = config.adversary.leech() || config.relay_server_only;
         let seeding_paused = Arc::new(AtomicBool::new(false));
         let local_cgnat = config.nat.is_cgnat();
         let offer_relay = config.relay_server_only
-            || (!local_cgnat && matches!(config.relay_mode, GraftRelayMode::Swarm | GraftRelayMode::External));
+            || (!local_cgnat
+                && matches!(
+                    config.relay_mode,
+                    GraftRelayMode::Swarm | GraftRelayMode::External
+                ));
         // External mode: only relay_server_only accepts circuits.
         let accept_relay = config.relay_server_only
             || (!local_cgnat && matches!(config.relay_mode, GraftRelayMode::Swarm));
@@ -458,11 +477,37 @@ impl Node {
         let memory_lookup = MemoryLookup::from_endpoint_info(peer_addrs_vec.clone());
 
         let bind_addr = SocketAddr::new(config.bind, config.port);
-        let _ = config.no_relay;
+        let (iroh_relay_mode, portmapper) = if config.no_relay {
+            // Shadow and private-mesh runs: no n0 relays, no portmapper.
+            (RelayMode::Disabled, PortmapperConfig::Disabled)
+        } else if let Some(url) = config.iroh_relay_url.as_deref() {
+            let relay_url: RelayUrl = url
+                .parse()
+                .map_err(|e| anyhow::anyhow!("bad --iroh-relay-url {url}: {e}"))?;
+            (
+                RelayMode::Custom(RelayMap::from(relay_url)),
+                PortmapperConfig::default(),
+            )
+        } else {
+            // Production default: n0 relay fleet + portmapper for NAT traversal.
+            (RelayMode::Default, PortmapperConfig::default())
+        };
+        info!(
+            "iroh transport: relay={} portmapper={} custom_url={:?}",
+            if config.no_relay {
+                "disabled"
+            } else if config.iroh_relay_url.is_some() {
+                "custom"
+            } else {
+                "default"
+            },
+            if config.no_relay { "off" } else { "on" },
+            config.iroh_relay_url,
+        );
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
-            .relay_mode(RelayMode::Disabled)
-            .portmapper_config(PortmapperConfig::Disabled)
+            .relay_mode(iroh_relay_mode)
+            .portmapper_config(portmapper)
             .clear_ip_transports()
             .bind_addr(bind_addr)?
             .address_lookup(memory_lookup.clone())
@@ -490,7 +535,8 @@ impl Node {
             onboard_inflight.clone(),
         );
         let blobs = BlobsProtocol::new(storage.store(), Some(events));
-        let audit = AuditProtocol::new(storage.clone(), config.sybil_leech);
+        let counters = Arc::new(Counters::default());
+        let audit = AuditProtocol::new(storage.clone(), config.adversary, counters.clone());
         let compute = ComputeProtocol::new(
             storage.clone(),
             ledger.clone(),
@@ -504,6 +550,7 @@ impl Node {
             pow.nonce,
             pow.c1,
             pow.c2,
+            pow.hasher,
             local_cgnat,
             config.region.clone(),
             local_quic_addr.clone(),
@@ -515,15 +562,19 @@ impl Node {
         );
         let content_announces: crate::whisper::SharedAnnounces =
             Arc::new(Mutex::new(HashMap::new()));
+        let reputation: crate::whisper::SharedReputation =
+            Arc::new(Mutex::new(ReputationView::new()));
         let whisper = WhisperProtocol::new(
             ledger.clone(),
-            known_peers.clone(),
             priority_audit.clone(),
             vanguard.clone(),
             flags.clone(),
             config.max_debt_bytes,
             content_announces.clone(),
+            reputation.clone(),
+            *local_id.as_bytes(),
         );
+        let lease_proto = LeaseProtocol::new(endpoint.secret_key().clone(), vanguard.clone());
         let comments_proto = CommentsProtocol::new(comments.clone(), ledger.clone(), pow.clone());
         let pex = PexProtocol::new(
             ledger.clone(),
@@ -542,6 +593,7 @@ impl Node {
             .accept(ID_ALPN, identity)
             .accept(WHISPER_ALPN, whisper)
             .accept(PEX_ALPN, pex)
+            .accept(LEASE_ALPN, lease_proto)
             .accept(COMMENTS_ALPN, comments_proto);
         if accept_relay {
             let relay_proto = RelayProtocol::new(
@@ -573,9 +625,8 @@ impl Node {
             http_port: config.http_port,
             quic_port: config.port,
             max_debt_bytes: config.max_debt_bytes,
-            leech: config.leech,
-            corruptor: config.corruptor,
-            sybil_leech: config.sybil_leech,
+            adversary: config.adversary,
+            counters,
             work_first: config.work_first,
             onboard_inflight,
             onboard_tx: onboard_tx.clone(),
@@ -588,8 +639,6 @@ impl Node {
             flags,
             comments,
             is_vanguard: config.vanguard,
-            bad_uploader: config.bad_uploader,
-            brigader: config.brigader,
             vanguard_tickets,
             region: config.region.clone(),
             peer_regions,
@@ -597,6 +646,9 @@ impl Node {
             content_announces,
             unpinned: Arc::new(Mutex::new(HashSet::new())),
             seeding_paused,
+            key_cache: Arc::new(Mutex::new(HashMap::new())),
+            key_fetch: tokio::sync::Mutex::new(()),
+            reputation,
         };
 
         // Background work-first onboarding worker.
@@ -606,21 +658,46 @@ impl Node {
             let ledger = node.ledger.clone();
             let peer_addrs = node.peer_addrs.clone();
             let inflight = node.onboard_inflight.clone();
+            let counters = node.counters.clone();
             let ticket = node.ticket().to_string();
             tokio::spawn(async move {
+                // Peers that keep failing onboarding (leeches, dead links) are retried
+                // with exponential backoff instead of on every blocked GET.
+                let mut cooling: HashMap<EndpointId, (std::time::Instant, u32)> = HashMap::new();
                 while let Some(peer_id) = onboard_rx.recv().await {
-                    if let Err(err) = run_onboard_peer(
+                    if let Some((until, _)) = cooling.get(&peer_id)
+                        && std::time::Instant::now() < *until
+                    {
+                        counters.inc("onboard.backoff");
+                        inflight.lock_safe().remove(&peer_id);
+                        continue;
+                    }
+                    let result = run_onboard_peer(
                         &endpoint,
                         &storage,
                         &ledger,
                         &peer_addrs,
                         &inflight,
+                        &counters,
                         &ticket,
                         peer_id,
                     )
-                    .await
-                    {
-                        warn!("onboard_peer {peer_id} err={err:#}");
+                    .await;
+                    match result {
+                        Ok(OnboardOutcome::Onboarded | OnboardOutcome::NothingToPush) => {
+                            cooling.remove(&peer_id);
+                        }
+                        Ok(OnboardOutcome::Failed) => {
+                            let fails = cooling.get(&peer_id).map_or(0, |(_, n)| *n) + 1;
+                            cooling.insert(
+                                peer_id,
+                                (std::time::Instant::now() + onboard_backoff(fails), fails),
+                            );
+                        }
+                        Err(err) => {
+                            inflight.lock_safe().remove(&peer_id);
+                            warn!("onboard_peer {peer_id} err={err:#}");
+                        }
                     }
                 }
             });
@@ -635,20 +712,18 @@ impl Node {
             }
         }
 
-        if node.corruptor {
+        #[cfg(feature = "sim")]
+        if node.adversary.corruptor() {
             spawn_corruptor(node.storage.clone(), node.data_dir.clone());
         }
 
         info!(
-            "node ticket={} quic={}:{} http={}:{} leech={} sybil={} corruptor={} work_first={}",
+            "node ticket={} quic={}:{} http={}:{} work_first={}",
             node.ticket(),
             node.advertise,
             node.quic_port,
             node.advertise,
             node.http_port,
-            node.leech,
-            node.sybil_leech,
-            node.corruptor,
             node.work_first
         );
 
@@ -656,15 +731,15 @@ impl Node {
     }
 
     pub fn is_leech(&self) -> bool {
-        self.leech || self.sybil_leech
+        self.adversary.leech()
     }
 
     pub fn is_sybil_leech(&self) -> bool {
-        self.sybil_leech
+        self.adversary.sybil_leech()
     }
 
     pub fn is_corruptor(&self) -> bool {
-        self.corruptor
+        self.adversary.corruptor()
     }
 
     pub fn work_first(&self) -> bool {
@@ -705,8 +780,10 @@ impl Node {
 
     pub fn local_addr(&self) -> EndpointAddr {
         let mut addr = self.endpoint().addr();
-        addr.addrs
-            .insert(TransportAddr::Ip(SocketAddr::new(self.advertise, self.quic_port)));
+        addr.addrs.insert(TransportAddr::Ip(SocketAddr::new(
+            self.advertise,
+            self.quic_port,
+        )));
         addr
     }
 
@@ -717,19 +794,13 @@ impl Node {
     fn remember_peer(&self, addr: EndpointAddr) {
         let id = addr.id;
         self.memory_lookup.add_endpoint_info(addr.clone());
-        self.known_peers.lock().expect("peers lock").insert(id);
-        self.peer_addrs
-            .lock()
-            .expect("peer_addrs lock")
-            .insert(id, addr);
+        self.known_peers.lock_safe().insert(id);
+        self.peer_addrs.lock_safe().insert(id, addr);
         let _ = self.ledger.ensure_peer(&id.to_string());
     }
 
     pub fn remember_peer_nat(&self, id: EndpointId, cgnat: bool) {
-        self.peer_nats
-            .lock()
-            .expect("peer_nats lock")
-            .insert(id, cgnat);
+        self.peer_nats.lock_safe().insert(id, cgnat);
     }
 
     pub fn remember_peer_nat_public(&self, id: EndpointId) {
@@ -738,15 +809,14 @@ impl Node {
 
     pub fn peer_is_cgnat(&self, id: EndpointId) -> bool {
         self.peer_nats
-            .lock()
-            .expect("peer_nats lock")
+            .lock_safe()
             .get(&id)
             .copied()
             .unwrap_or(false)
     }
 
     pub fn set_external_relay(&self, addr: EndpointAddr) {
-        *self.external_relay.lock().expect("external_relay lock") = Some(addr);
+        *self.external_relay.lock_safe() = Some(addr);
     }
 
     pub fn nat(&self) -> NatKind {
@@ -768,19 +838,14 @@ impl Node {
 
     /// Up to `n` distinct public relay candidates (external mode returns at most one).
     pub fn pick_relay_addrs(&self, n: usize) -> Vec<EndpointAddr> {
-        if let Some(addr) = self
-            .external_relay
-            .lock()
-            .expect("external_relay lock")
-            .clone()
-        {
+        if let Some(addr) = self.external_relay.lock_safe().clone() {
             return vec![addr];
         }
         if !matches!(self.relay_mode, GraftRelayMode::Swarm) || n == 0 {
             return Vec::new();
         }
-        let addrs = self.peer_addrs.lock().expect("peer_addrs lock");
-        let nats = self.peer_nats.lock().expect("peer_nats lock");
+        let addrs = self.peer_addrs.lock_safe();
+        let nats = self.peer_nats.lock_safe();
         let publics: Vec<EndpointAddr> = addrs
             .iter()
             .filter(|(id, _)| **id != self.endpoint_id())
@@ -800,16 +865,14 @@ impl Node {
     pub fn status(&self) -> Result<NodeStatus> {
         let peers: Vec<String> = self
             .known_peers
-            .lock()
-            .expect("peers lock")
+            .lock_safe()
             .iter()
             .map(|id| id.to_string())
             .collect();
-        let nats = self.peer_nats.lock().expect("peer_nats lock");
+        let nats = self.peer_nats.lock_safe();
         let peer_tickets = self
             .peer_addrs
-            .lock()
-            .expect("peer_addrs lock")
+            .lock_safe()
             .iter()
             .map(|(id, addr)| {
                 let nat = if nats.get(id).copied().unwrap_or(false) {
@@ -819,8 +882,7 @@ impl Node {
                 };
                 let region = self
                     .peer_regions
-                    .lock()
-                    .expect("peer_regions")
+                    .lock_safe()
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| "unknown".into());
@@ -838,8 +900,7 @@ impl Node {
             Some(self.ticket().to_string())
         } else if matches!(self.relay_mode, GraftRelayMode::External) {
             self.external_relay
-                .lock()
-                .expect("external_relay lock")
+                .lock_safe()
                 .as_ref()
                 .map(|a| EndpointTicket::new(a.clone()).to_string())
         } else {
@@ -866,7 +927,7 @@ impl Node {
                 if self.is_vanguard {
                     out.push(self.ticket().to_string());
                 }
-                for a in self.vanguard_tickets.lock().expect("vg tickets").iter() {
+                for a in self.vanguard_tickets.lock_safe().iter() {
                     out.push(EndpointTicket::new(a.clone()).to_string());
                 }
                 out.sort();
@@ -874,6 +935,7 @@ impl Node {
                 out
             },
             region: self.region.clone(),
+            counters: self.counters.snapshot(),
         })
     }
 
@@ -900,42 +962,35 @@ impl Node {
             if bytes.len() > 256 * 1024 || bytes.is_empty() || bytes[0] != b'{' {
                 continue;
             }
-            if let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes) {
-                if !m.segments.is_empty() || matches!(m.kind, ContentKind::VideoHls) {
-                    let vid = if m.video_id.is_empty() {
-                        None
-                    } else {
-                        Some(m.video_id.clone())
-                    };
-                    let blocked = vid
-                        .as_ref()
-                        .map(|id| {
-                            !self
-                                .vanguard
-                                .lock()
-                                .expect("vg")
-                                .state(id)
-                                .allows_playback()
-                        })
-                        .unwrap_or(false);
-                    let title = if !m.title.is_empty() {
-                        m.title.clone()
-                    } else {
-                        vid.as_deref()
-                            .map(|id| format!("Video {}", short_id(id)))
-                            .unwrap_or_else(|| format!("Video {}", short_id(&pin.hash)))
-                    };
-                    out.push(CatalogItem {
-                        kind: "video".into(),
-                        manifest_hash: pin.hash.clone(),
-                        video_id: vid,
-                        content_id: None,
-                        title: Some(title),
-                        segment_count: Some(m.segments.len()),
-                        file_count: None,
-                        blocked,
-                    });
-                }
+            if let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes)
+                && (!m.segments.is_empty() || matches!(m.kind, ContentKind::VideoHls))
+            {
+                let vid = if m.video_id.is_empty() {
+                    None
+                } else {
+                    Some(m.video_id.clone())
+                };
+                let blocked = vid
+                    .as_ref()
+                    .map(|id| !self.vanguard.lock_safe().state(id).allows_playback())
+                    .unwrap_or(false);
+                let title = if !m.title.is_empty() {
+                    m.title.clone()
+                } else {
+                    vid.as_deref()
+                        .map(|id| format!("Video {}", short_id(id)))
+                        .unwrap_or_else(|| format!("Video {}", short_id(&pin.hash)))
+                };
+                out.push(CatalogItem {
+                    kind: "video".into(),
+                    manifest_hash: pin.hash.clone(),
+                    video_id: vid,
+                    content_id: None,
+                    title: Some(title),
+                    segment_count: Some(m.segments.len()),
+                    file_count: None,
+                    blocked,
+                });
             }
         }
         // Stable order by hash.
@@ -949,7 +1004,7 @@ impl Node {
     }
 
     fn moderation_label(&self, id: &str) -> String {
-        let st = self.vanguard.lock().expect("vg").state(id);
+        let st = self.vanguard.lock_safe().state(id);
         if st.is_revoked() {
             "revoked".into()
         } else if st.is_paused() {
@@ -960,11 +1015,11 @@ impl Node {
     }
 
     pub fn is_pinned_id(&self, id: &str) -> bool {
-        !self.unpinned.lock().expect("unpinned").contains(id)
+        !self.unpinned.lock_safe().contains(id)
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) {
-        let mut set = self.unpinned.lock().expect("unpinned");
+        let mut set = self.unpinned.lock_safe();
         if pinned {
             set.remove(id);
         } else {
@@ -977,7 +1032,7 @@ impl Node {
         use crate::manifest::{ContentKind, HlsManifest};
         let q = q.trim().to_ascii_lowercase();
         let mut by_id: HashMap<String, FeedItem> = HashMap::new();
-        let peer_count = self.known_peers.lock().expect("peers").len().max(1);
+        let peer_count = self.known_peers.lock_safe().len().max(1);
 
         let pins = self.storage.list_pins()?;
         for pin in pins {
@@ -1024,8 +1079,7 @@ impl Node {
 
         let announces: Vec<_> = self
             .content_announces
-            .lock()
-            .expect("announces")
+            .lock_safe()
             .values()
             .cloned()
             .collect();
@@ -1064,7 +1118,7 @@ impl Node {
                 || item.description.to_ascii_lowercase().contains(&q)
                 || item.creator_pubkey.to_ascii_lowercase().contains(&q)
         });
-        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         Ok(out)
     }
 
@@ -1094,33 +1148,27 @@ impl Node {
             }
         }
         // Try as manifest hash directly (local).
-        if let Ok(hash) = video_id.parse::<Hash>() {
-            if let Ok(bytes) = self.storage.get_bytes(hash).await {
-                if let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes) {
-                    return Ok(Some((video_id.to_string(), m)));
-                }
-            }
+        if let Ok(hash) = video_id.parse::<Hash>()
+            && let Ok(bytes) = self.storage.get_bytes(hash).await
+            && let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes)
+        {
+            return Ok(Some((video_id.to_string(), m)));
         }
         // Swarm: resolve via content announce + fetch manifest blob (relay-aware).
         let announced = self
             .content_announces
-            .lock()
-            .expect("announces")
+            .lock_safe()
             .get(video_id)
             .map(|a| a.manifest_hash.clone());
-        if let Some(mh) = announced {
-            if let Ok(hash) = mh.parse::<Hash>() {
-                if let Ok(bytes) = self.get_or_fetch_blob(hash).await {
-                    if let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes) {
-                        if m.video_id == video_id
-                            || matches!(m.kind, ContentKind::VideoHls)
-                            || !m.segments.is_empty()
-                        {
-                            return Ok(Some((mh, m)));
-                        }
-                    }
-                }
-            }
+        if let Some(mh) = announced
+            && let Ok(hash) = mh.parse::<Hash>()
+            && let Ok(bytes) = self.get_or_fetch_blob(hash).await
+            && let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes)
+            && (m.video_id == video_id
+                || matches!(m.kind, ContentKind::VideoHls)
+                || !m.segments.is_empty())
+        {
+            return Ok(Some((mh, m)));
         }
         Ok(None)
     }
@@ -1131,9 +1179,7 @@ impl Node {
         video_id: &str,
         segment_name: &str,
     ) -> Result<(Bytes, &'static str)> {
-        use crate::manifest::{
-            decrypt_segment, parse_hash_hex, segment_nonce, verify_capsule, KeyCapsule,
-        };
+        use crate::manifest::{decrypt_segment, parse_hash_hex, segment_nonce};
         if !self.playback_allowed(video_id) {
             bail!("playback paused or revoked");
         }
@@ -1155,16 +1201,8 @@ impl Node {
             return Ok((bytes, "video/mp2t"));
         }
 
-        let capsule_hex = manifest
-            .key_capsule_hash
-            .as_deref()
-            .context("missing key capsule")?;
-        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
-        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
-        let capsule: KeyCapsule =
-            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
-        verify_capsule(&capsule)?;
-        let key = manifest.lease_key.context("lease_key missing")?;
+        let capsule = self.load_capsule(&manifest).await?;
+        let key = self.content_key(&capsule).await?;
         let hash = Hash::from_bytes(parse_hash_hex(&seg.hash)?);
         let cipher = self.get_or_fetch_blob(hash).await?;
         let nonce = if idx < capsule.segment_nonces.len() {
@@ -1207,9 +1245,7 @@ impl Node {
     }
 
     pub async fn serve_thumbnail(&self, video_id: &str) -> Result<(Bytes, &'static str)> {
-        use crate::manifest::{
-            decrypt_segment, parse_hash_hex, segment_nonce, verify_capsule, KeyCapsule,
-        };
+        use crate::manifest::{decrypt_segment, parse_hash_hex, segment_nonce};
         if !self.playback_allowed(video_id) {
             bail!("playback paused or revoked");
         }
@@ -1217,25 +1253,14 @@ impl Node {
             .find_hls_manifest(video_id)
             .await?
             .context("video not found")?;
-        let th = manifest
-            .thumbnail_hash
-            .as_deref()
-            .context("no thumbnail")?;
+        let th = manifest.thumbnail_hash.as_deref().context("no thumbnail")?;
         let hash = Hash::from_bytes(parse_hash_hex(th)?);
         let bytes = self.get_or_fetch_blob(hash).await?;
         if !manifest.encrypted {
             return Ok((bytes, "image/jpeg"));
         }
-        let key = manifest.lease_key.context("lease_key missing")?;
-        let capsule_hex = manifest
-            .key_capsule_hash
-            .as_deref()
-            .context("missing key capsule")?;
-        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
-        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
-        let capsule: KeyCapsule =
-            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
-        verify_capsule(&capsule)?;
+        let capsule = self.load_capsule(&manifest).await?;
+        let key = self.content_key(&capsule).await?;
         let idx = manifest.segments.len();
         let nonce = if idx < capsule.segment_nonces.len() {
             capsule.segment_nonces[idx]
@@ -1247,14 +1272,7 @@ impl Node {
     }
 
     pub async fn item_detail(&self, id: &str, show_hidden: bool) -> Result<ItemDetail> {
-        let local_pk = self
-            .endpoint()
-            .secret_key()
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let local_pk = hex::encode(self.endpoint().secret_key().public().as_bytes());
 
         if let Some((mh, m)) = self.find_hls_manifest(id).await? {
             let (comments, _hides) = self.comments.list_for_video(&m.video_id)?;
@@ -1286,13 +1304,7 @@ impl Node {
         }
 
         // Announced-only stub.
-        if let Some(ann) = self
-            .content_announces
-            .lock()
-            .expect("announces")
-            .get(id)
-            .cloned()
-        {
+        if let Some(ann) = self.content_announces.lock_safe().get(id).cloned() {
             return Ok(ItemDetail {
                 id: ann.content_id.clone(),
                 kind: ann.kind,
@@ -1322,7 +1334,7 @@ impl Node {
         body: String,
         parent_msg_hash: Option<[u8; 32]>,
     ) -> Result<String> {
-        use crate::comments::{comment_hash, sign_comment, Comment, CommentMsg};
+        use crate::comments::{Comment, CommentMsg, comment_hash, sign_comment};
         let secret = self.endpoint().secret_key().clone();
         let c = sign_comment(
             &secret,
@@ -1338,48 +1350,36 @@ impl Node {
         let hash = self.comments.insert_comment(&c)?;
         let peers: Vec<_> = self
             .peer_addrs
-            .lock()
-            .expect("peer_addrs")
+            .lock_safe()
             .values()
-            .cloned()
             .take(5)
+            .cloned()
             .collect();
         for peer in peers {
-            let _ = crate::comments::send_comment(
-                self.endpoint(),
-                peer,
-                CommentMsg::Post(c.clone()),
-            )
-            .await;
+            let _ =
+                crate::comments::send_comment(self.endpoint(), peer, CommentMsg::Post(c.clone()))
+                    .await;
         }
         let _ = comment_hash(&c);
-        Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+        Ok(hex::encode(hash))
     }
 
     pub async fn hide_comment(&self, video_id: &str, msg_hash_hex: &str) -> Result<()> {
-        use crate::comments::{sign_hide, CommentMsg};
+        use crate::comments::{CommentMsg, sign_hide};
         let detail = self.item_detail(video_id, true).await?;
-        let local_pk = self
-            .endpoint()
-            .secret_key()
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let local_pk = hex::encode(self.endpoint().secret_key().public().as_bytes());
         if !detail.is_creator && detail.creator_pubkey != local_pk {
             bail!("only creator can hide comments");
         }
-        let bytes = parse_hex32(msg_hash_hex).context("bad msg_hash")?;
+        let bytes = crate::util::parse_hex32(msg_hash_hex).context("bad msg_hash")?;
         let t = sign_hide(self.endpoint().secret_key(), bytes);
         self.comments.hide(&t)?;
         let peers: Vec<_> = self
             .peer_addrs
-            .lock()
-            .expect("peer_addrs")
+            .lock_safe()
             .values()
-            .cloned()
             .take(5)
+            .cloned()
             .collect();
         for peer in peers {
             let _ =
@@ -1390,8 +1390,8 @@ impl Node {
     }
 
     pub async fn vote_comment(&self, msg_hash_hex: &str, action: &str) -> Result<()> {
-        use crate::comments::{sign_spam, sign_upvote, CommentMsg};
-        let hash = parse_hex32(msg_hash_hex).context("bad msg_hash")?;
+        use crate::comments::{CommentMsg, sign_spam, sign_upvote};
+        let hash = crate::util::parse_hex32(msg_hash_hex).context("bad msg_hash")?;
         let secret = self.endpoint().secret_key().clone();
         let weight = self
             .ledger
@@ -1401,11 +1401,10 @@ impl Node {
         let ts = crate::manifest::now_ms();
         let peers: Vec<_> = self
             .peer_addrs
-            .lock()
-            .expect("peer_addrs")
+            .lock_safe()
             .values()
-            .cloned()
             .take(5)
+            .cloned()
             .collect();
         match action {
             "upvote" => {
@@ -1437,11 +1436,7 @@ impl Node {
         Ok(())
     }
 
-    pub async fn cast_vanguard(
-        &self,
-        video_id: &str,
-        action: &str,
-    ) -> Result<()> {
+    pub async fn cast_vanguard(&self, video_id: &str, action: &str) -> Result<()> {
         if !self.is_vanguard {
             bail!("node is not a vanguard");
         }
@@ -1453,13 +1448,16 @@ impl Node {
         };
         let seq = self
             .vanguard
-            .lock()
-            .expect("vg")
+            .lock_safe()
             .state(video_id)
             .seq()
             .saturating_add(1);
-        let (signer, sig) =
-            crate::whisper::sign_moderation(self.endpoint().secret_key(), kind, video_id.into(), seq);
+        let (signer, sig) = crate::whisper::sign_moderation(
+            self.endpoint().secret_key(),
+            kind,
+            video_id.into(),
+            seq,
+        );
         let receipt = crate::whisper::ModerationReceipt {
             kind,
             video_id: video_id.to_string(),
@@ -1488,8 +1486,8 @@ impl Node {
         } else {
             bytes_out as f64 / bytes_in as f64
         };
-        let rtts = self.peer_rtt_ms.lock().expect("rtt").clone();
-        let regions = self.peer_regions.lock().expect("regions").clone();
+        let rtts = self.peer_rtt_ms.lock_safe().clone();
+        let regions = self.peer_regions.lock_safe().clone();
         let peers: Vec<PeerRtt> = status
             .peers
             .iter()
@@ -1547,12 +1545,10 @@ impl Node {
         if let Ok(bytes) = self.storage.get_bytes(h).await {
             return Some((h, bytes.len() as u64));
         }
-        if fetch {
-            if let Ok(bytes) = self.get_or_fetch_blob(h).await {
-                let sz = bytes.len() as u64;
-                let _ = self.storage.pin(h, sz);
-                return Some((h, sz));
-            }
+        if fetch && let Ok(bytes) = self.get_or_fetch_blob(h).await {
+            let sz = bytes.len() as u64;
+            let _ = self.storage.pin(h, sz);
+            return Some((h, sz));
         }
         None
     }
@@ -1561,10 +1557,10 @@ impl Node {
         use crate::manifest::HlsManifest;
         let mut out: Vec<(Hash, u64)> = Vec::new();
         let push = |out: &mut Vec<(Hash, u64)>, pair: Option<(Hash, u64)>| {
-            if let Some(p) = pair {
-                if !out.iter().any(|(h, _)| *h == p.0) {
-                    out.push(p);
-                }
+            if let Some(p) = pair
+                && !out.iter().any(|(h, _)| *h == p.0)
+            {
+                out.push(p);
             }
         };
 
@@ -1586,25 +1582,24 @@ impl Node {
 
         let mh = self
             .content_announces
-            .lock()
-            .expect("announces")
+            .lock_safe()
             .get(id)
             .map(|a| a.manifest_hash.clone());
-        if let Some(mh) = mh {
-            if let Some((hash, sz)) = self.resolve_hash_size(&mh, fetch).await {
-                out.push((hash, sz));
-                if let Ok(bytes) = self.storage.get_bytes(hash).await {
-                    if let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes) {
-                        if let Some(th) = m.thumbnail_hash.as_deref() {
-                            push(&mut out, self.resolve_hash_size(th, fetch).await);
-                        }
-                        if let Some(cap) = m.key_capsule_hash.as_deref() {
-                            push(&mut out, self.resolve_hash_size(cap, fetch).await);
-                        }
-                        for seg in &m.segments {
-                            push(&mut out, self.resolve_hash_size(&seg.hash, fetch).await);
-                        }
-                    }
+        if let Some(mh) = mh
+            && let Some((hash, sz)) = self.resolve_hash_size(&mh, fetch).await
+        {
+            out.push((hash, sz));
+            if let Ok(bytes) = self.storage.get_bytes(hash).await
+                && let Ok(m) = serde_json::from_slice::<HlsManifest>(&bytes)
+            {
+                if let Some(th) = m.thumbnail_hash.as_deref() {
+                    push(&mut out, self.resolve_hash_size(th, fetch).await);
+                }
+                if let Some(cap) = m.key_capsule_hash.as_deref() {
+                    push(&mut out, self.resolve_hash_size(cap, fetch).await);
+                }
+                for seg in &m.segments {
+                    push(&mut out, self.resolve_hash_size(&seg.hash, fetch).await);
                 }
             }
         }
@@ -1689,16 +1684,12 @@ impl Node {
         if region.is_empty() || region == "unknown" {
             return;
         }
-        self.peer_regions
-            .lock()
-            .expect("peer_regions")
-            .insert(id, region);
+        self.peer_regions.lock_safe().insert(id, region);
     }
 
     pub fn peer_region(&self, id: EndpointId) -> String {
         self.peer_regions
-            .lock()
-            .expect("peer_regions")
+            .lock_safe()
             .get(&id)
             .cloned()
             .unwrap_or_else(|| "unknown".into())
@@ -1708,11 +1699,11 @@ impl Node {
         if !(sample_ms.is_finite() && sample_ms >= 0.0) {
             return;
         }
-        let mut map = self.peer_rtt_ms.lock().expect("peer_rtt");
+        let mut map = self.peer_rtt_ms.lock_safe();
         let entry = map.entry(id).or_insert(sample_ms);
         *entry = 0.3 * sample_ms + 0.7 * *entry;
-        if rand::random::<u32>() % 20 == 0 {
-            info!("sim_event peer_rtt peer={id} ms={:.1}", *entry);
+        if rand::random::<u32>().is_multiple_of(20) {
+            sim_info!("sim_event peer_rtt peer={id} ms={:.1}", *entry);
         }
     }
 
@@ -1726,7 +1717,7 @@ impl Node {
             addrs.shuffle(&mut rand::rng());
             return addrs;
         }
-        let rtts = self.peer_rtt_ms.lock().expect("peer_rtt").clone();
+        let rtts = self.peer_rtt_ms.lock_safe().clone();
         addrs.sort_by(|a, b| {
             let ra = rtts.get(&a.id).copied().unwrap_or(f64::MAX);
             let rb = rtts.get(&b.id).copied().unwrap_or(f64::MAX);
@@ -1739,12 +1730,113 @@ impl Node {
         self.is_vanguard
     }
 
+    /// Bootstrap a genesis vanguard registry from the current vanguard ticket
+    /// set (plus ourselves when we are a vanguard). Requires enough local
+    /// signing keys — for a single-node bootstrap the node signs alone with
+    /// threshold 1; multi-node genesis is assembled off-band and gossiped.
+    pub fn bootstrap_vanguard_registry(&self) -> Result<()> {
+        use crate::vanguard_registry::{SignedRegistry, ShareRefreshPlan};
+        if !self.is_vanguard {
+            bail!("only a vanguard can bootstrap the registry");
+        }
+        let mut members = Vec::new();
+        members.push(*self.endpoint().id().as_bytes());
+        for addr in self.vanguard_tickets.lock_safe().iter() {
+            members.push(*addr.id.as_bytes());
+        }
+        members.sort();
+        members.dedup();
+        let threshold = self.vanguard.lock_safe().threshold.min(members.len()).max(1);
+        let secret = self.endpoint().secret_key().clone();
+        let reg = SignedRegistry::genesis(members, threshold, &[secret])?;
+        let advanced = self.vanguard.lock_safe().apply_registry(reg.clone())?;
+        if advanced {
+            let plan = ShareRefreshPlan::from_registry(&reg);
+            self.vanguard.lock_safe().mark_refreshed(plan.epoch);
+            sim_info!(
+                "sim_event vanguard_registry_genesis epoch={} members={}",
+                plan.epoch,
+                plan.holders.len()
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn gossip_vanguard_registry(&self) -> Result<()> {
+        let Some(reg) = self.vanguard.lock_safe().registry.clone() else {
+            return Ok(());
+        };
+        let env = crate::whisper::WhisperEnvelope::VanguardRegistry(reg);
+        let peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        for addr in peers.into_iter().take(16) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::whisper::send_envelope(self.endpoint(), addr, env.clone()),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// If the accepted registry advanced past our last refresh, re-point the
+    /// escrow holder list used for *new* publishes. Existing videos keep their
+    /// capsules (holders are bound at publish time); a full re-deal of every
+    /// active video is left to an operator-triggered path to avoid mass
+    /// re-encrypt storms.
+    pub fn maybe_note_share_refresh(&self) {
+        use crate::vanguard_registry::ShareRefreshPlan;
+        let mut vg = self.vanguard.lock_safe();
+        if !vg.needs_share_refresh() {
+            return;
+        }
+        if let Some(reg) = vg.registry.clone() {
+            let plan = ShareRefreshPlan::from_registry(&reg);
+            vg.set_vanguard_ids(plan.holders.clone());
+            vg.mark_refreshed(plan.epoch);
+            sim_info!(
+                "sim_event vanguard_share_refresh epoch={} holders={}",
+                plan.epoch,
+                plan.holders.len()
+            );
+        }
+    }
+
+    /// Admit a candidate into a proposed next epoch when their effective trust
+    /// clears the floor. Returns the signed registry for gossip when we hold
+    /// enough co-signers locally (single-signer bootstrap / lab use).
+    pub fn propose_vanguard_admission(&self, candidate: [u8; 32], effective_trust: u64) -> Result<()> {
+        use crate::vanguard_registry::{self, propose_next};
+        if !vanguard_registry::eligible_for_vanguard(effective_trust) {
+            bail!(
+                "candidate trust {effective_trust} below vanguard floor {}",
+                vanguard_registry::MIN_VANGUARD_TRUST
+            );
+        }
+        let (prior, secrets) = {
+            let vg = self.vanguard.lock_safe();
+            let Some(reg) = vg.registry.clone() else {
+                bail!("no registry to extend; bootstrap first");
+            };
+            (reg.epoch, vec![self.endpoint().secret_key().clone()])
+        };
+        let mut members = prior.members.clone();
+        if !members.contains(&candidate) {
+            members.push(candidate);
+        }
+        let next = propose_next(&prior, members, &secrets)?;
+        let advanced = self.vanguard.lock_safe().apply_registry(next)?;
+        if advanced {
+            self.maybe_note_share_refresh();
+        }
+        Ok(())
+    }
+
     pub fn is_bad_uploader(&self) -> bool {
-        self.bad_uploader
+        self.adversary.bad_uploader()
     }
 
     pub fn is_brigader(&self) -> bool {
-        self.brigader
+        self.adversary.brigader()
     }
 
     pub fn vanguard_state(&self) -> SharedVanguard {
@@ -1760,84 +1852,209 @@ impl Node {
     }
 
     pub fn remember_vanguard(&self, addr: EndpointAddr) {
-        let mut list = self.vanguard_tickets.lock().expect("vg tickets");
+        let mut list = self.vanguard_tickets.lock_safe();
         if !list.iter().any(|a| a.id == addr.id) {
             list.push(addr);
         }
         let ids: Vec<[u8; 32]> = list.iter().map(|a| *a.id.as_bytes()).collect();
-        self.vanguard.lock().expect("vg").set_vanguard_ids(ids);
+        self.vanguard.lock_safe().set_vanguard_ids(ids);
     }
 
     /// Playback allowed if Active and (optionally) lease verifies.
     pub fn playback_allowed(&self, video_id: &str) -> bool {
-        let st = self.vanguard.lock().expect("vg").state(video_id);
+        let st = self.vanguard.lock_safe().state(video_id);
         if !st.allows_playback() {
-            info!("sim_event pause_playback_blocked video={video_id}");
+            sim_info!("sim_event pause_playback_blocked video={video_id}");
             return false;
         }
         true
     }
 
+    /// Fetch, verify and bind-check the key capsule named by `manifest`.
+    async fn load_capsule(
+        &self,
+        manifest: &crate::manifest::HlsManifest,
+    ) -> Result<crate::manifest::KeyCapsule> {
+        use crate::manifest::{KeyCapsule, parse_hash_hex, verify_capsule};
+        let capsule_hex = manifest
+            .key_capsule_hash
+            .as_deref()
+            .context("missing key capsule")?;
+        let capsule_hash = Hash::from_bytes(parse_hash_hex(capsule_hex)?);
+        let capsule_bytes = self.get_or_fetch_blob(capsule_hash).await?;
+        let capsule: KeyCapsule =
+            serde_json::from_slice(&capsule_bytes).context("decode KeyCapsule")?;
+        verify_capsule(&capsule)?;
+        if capsule.video_id != manifest.video_id {
+            bail!("capsule belongs to a different video");
+        }
+        let creator_hex = hex::encode(capsule.creator_pubkey);
+        if !manifest.creator_pubkey.is_empty() && manifest.creator_pubkey != creator_hex {
+            bail!("manifest creator does not match capsule creator");
+        }
+        Ok(capsule)
+    }
+
+    /// Content key for `capsule`: from the in-memory lease cache while the
+    /// lease is valid, otherwise reconstructed from escrow holders' shares.
+    async fn content_key(&self, capsule: &crate::manifest::KeyCapsule) -> Result<[u8; 32]> {
+        let cached = |this: &Self| {
+            let now = crate::manifest::now_ms();
+            this.key_cache
+                .lock_safe()
+                .get(&capsule.video_id)
+                .filter(|(_, exp)| *exp > now)
+                .map(|(k, _)| *k)
+        };
+        if let Some(key) = cached(self) {
+            return Ok(key);
+        }
+        let _guard = self.key_fetch.lock().await;
+        if let Some(key) = cached(self) {
+            return Ok(key);
+        }
+        let directory = Arc::new(PeerDirectory {
+            peer_addrs: self.peer_addrs.clone(),
+            tickets: self.vanguard_tickets.clone(),
+        });
+        let (key, exp) =
+            lease::acquire_content_key(self.endpoint(), &self.vanguard, directory, capsule).await?;
+        let mut cache = self.key_cache.lock_safe();
+        let now = crate::manifest::now_ms();
+        cache.retain(|_, (_, e)| *e > now);
+        cache.insert(capsule.video_id.clone(), (key, exp));
+        Ok(key)
+    }
+
     pub fn heal_allowed_for_hash(&self, hash: &[u8; 32]) -> bool {
-        let vg = self.vanguard.lock().expect("vg");
+        let vg = self.vanguard.lock_safe();
         if let Some(vid) = vg.video_for_hash(hash) {
             return vg.state(&vid).allows_heal();
         }
         true
     }
 
-    /// Escrow Shamir shares to known vanguard peers via whisper.
+    /// Choose escrow holders for a new video: known vanguard peers (and this
+    /// node, if it is a vanguard), threshold `max(configured, 3)`.
+    ///
+    /// With fewer holders than the threshold the node degrades honestly: it
+    /// includes itself and requires *all* holders, so the key is never
+    /// reachable without cooperation — but a lone node can still play its own
+    /// video.
+    fn plan_escrow(&self) -> EscrowPlan {
+        let me = self.endpoint_id();
+        let mut holders: Vec<EndpointAddr> = Vec::new();
+        for addr in self.vanguard_tickets.lock_safe().iter() {
+            if addr.id != me && !holders.iter().any(|h| h.id == addr.id) {
+                holders.push(addr.clone());
+            }
+        }
+        holders.truncate(vanguard::MAX_HOLDERS);
+        let want_threshold = self.vanguard.lock_safe().threshold.max(DEFAULT_THRESHOLD);
+        if self.is_vanguard && holders.len() < vanguard::MAX_HOLDERS {
+            holders.push(EndpointAddr::new(me));
+        }
+        if holders.len() >= want_threshold {
+            let threshold = want_threshold;
+            return EscrowPlan { holders, threshold };
+        }
+        if !holders.iter().any(|h| h.id == me) {
+            holders.push(EndpointAddr::new(me));
+        }
+        warn!(
+            "only {} escrow holder(s) available (< threshold {want_threshold}); \
+             requiring all of them for playback",
+            holders.len()
+        );
+        let threshold = holders.len();
+        EscrowPlan { holders, threshold }
+    }
+
+    /// Deliver each holder its share (ours is stored locally). Fails unless at
+    /// least `threshold` holders confirm receipt, since the video would
+    /// otherwise be unplayable.
     pub async fn escrow_shares(
         &self,
-        video_id: &str,
-        shares: Vec<vanguard::ShamirShare>,
+        capsule: &crate::manifest::KeyCapsule,
+        shares: Vec<crate::escrow::EscrowShare>,
         ciphertext_hashes: Vec<[u8; 32]>,
     ) -> Result<()> {
         let secret = self.endpoint().secret_key();
-        let vanguards: Vec<EndpointAddr> = self
-            .vanguard_tickets
-            .lock()
-            .expect("vg tickets")
-            .clone();
-        // Also try public peers if we don't have enough dedicated tickets.
-        let mut targets = vanguards;
-        if targets.len() < shares.len() {
-            let addrs = self.peer_addrs.lock().expect("peer_addrs").clone();
-            for (_id, addr) in addrs {
-                if targets.iter().any(|t| t.id == addr.id) {
-                    continue;
-                }
-                targets.push(addr);
-                if targets.len() >= shares.len() {
-                    break;
-                }
+        let me = self.endpoint_id();
+        let mut delivered = 0usize;
+        for (share, holder_id) in shares.into_iter().zip(capsule.holders.iter()) {
+            if holder_id == me.as_bytes() {
+                self.vanguard.lock_safe().store_share(
+                    capsule.video_id.clone(),
+                    share,
+                    capsule.clone(),
+                );
+                delivered += 1;
+                continue;
             }
-        }
-        for (share, peer) in shares.into_iter().zip(targets.into_iter()) {
+            let Some(addr) = self.holder_addr(holder_id) else {
+                warn!(
+                    "no address for escrow holder {}",
+                    crate::util::hex_prefix(holder_id)
+                );
+                continue;
+            };
             let msg = whisper::make_share_escrow(
                 secret,
-                video_id.to_string(),
+                capsule.clone(),
                 share,
                 ciphertext_hashes.clone(),
             );
-            if let Err(err) =
-                whisper::send_envelope(self.endpoint(), peer.clone(), whisper::WhisperEnvelope::ShareEscrow(msg))
-                    .await
-            {
-                warn!("share escrow to {} failed: {err:#}", peer.id);
+            let mut sent = false;
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+                }
+                match whisper::send_envelope(
+                    self.endpoint(),
+                    addr.clone(),
+                    whisper::WhisperEnvelope::ShareEscrow(msg.clone()),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(err) => warn!(
+                        "share escrow to {} failed (attempt {}): {err:#}",
+                        addr.id,
+                        attempt + 1
+                    ),
+                }
             }
+            if sent {
+                delivered += 1;
+            }
+        }
+        let threshold = capsule.threshold();
+        if delivered < threshold {
+            bail!(
+                "escrow reached only {delivered} of the {threshold} holders needed; \
+                 video {} would be unplayable",
+                capsule.video_id
+            );
         }
         Ok(())
     }
 
+    /// Address for a holder id: a known peer, a known vanguard, or the bare id
+    /// (resolved through discovery).
+    fn holder_addr(&self, holder: &[u8; 32]) -> Option<EndpointAddr> {
+        PeerDirectory {
+            peer_addrs: self.peer_addrs.clone(),
+            tickets: self.vanguard_tickets.clone(),
+        }
+        .addr_of(holder)
+    }
+
     pub async fn fanout_moderation(&self, receipt: whisper::ModerationReceipt) -> Result<()> {
-        let peers: Vec<EndpointAddr> = self
-            .peer_addrs
-            .lock()
-            .expect("peer_addrs")
-            .values()
-            .cloned()
-            .collect();
+        let peers: Vec<EndpointAddr> = self.peer_addrs.lock_safe().values().cloned().collect();
         for peer in peers.into_iter().take(8) {
             let _ = whisper::send_envelope(
                 self.endpoint(),
@@ -1847,7 +2064,7 @@ impl Node {
             .await;
         }
         // Apply locally too.
-        self.vanguard.lock().expect("vg").apply_moderation(
+        self.vanguard.lock_safe().apply_moderation(
             receipt.kind.into(),
             &receipt.video_id,
             receipt.seq,
@@ -1868,13 +2085,12 @@ impl Node {
             weight,
         );
         let crossed = {
-            let mut f = self.flags.lock().expect("flags");
+            let mut f = self.flags.lock_safe();
             f.cast(&flag, weight)
         };
         let peers: Vec<EndpointAddr> = self
             .peer_addrs
-            .lock()
-            .expect("peer_addrs")
+            .lock_safe()
             .values()
             .take(5)
             .cloned()
@@ -1888,7 +2104,7 @@ impl Node {
             .await;
         }
         if crossed {
-            let mut vg = self.vanguard.lock().expect("vg");
+            let mut vg = self.vanguard.lock_safe();
             let seq = vg.state(video_id).seq().saturating_add(1);
             vg.apply_moderation(vanguard::ModerationKind::Pause, video_id, seq);
         }
@@ -1897,11 +2113,7 @@ impl Node {
 
     /// GC ciphertext after revoke.
     pub async fn gc_revoked(&self, video_id: &str) -> Result<()> {
-        let hashes = self
-            .vanguard
-            .lock()
-            .expect("vg")
-            .ciphertext_hashes(video_id);
+        let hashes = self.vanguard.lock_safe().ciphertext_hashes(video_id);
         for h in hashes {
             let _ = self.storage.delete_blob(Hash::from_bytes(h)).await;
         }
@@ -1934,23 +2146,22 @@ impl Node {
 
     /// Number of known peers (mesh degree, excluding self).
     pub fn peer_count(&self) -> usize {
-        self.known_peers.lock().expect("peers lock").len()
+        self.known_peers.lock_safe().len()
     }
 
     pub fn knows_peer_id(&self, node_id: &str) -> bool {
         self.known_peers
-            .lock()
-            .expect("peers lock")
+            .lock_safe()
             .iter()
             .any(|id| id.to_string() == node_id)
     }
 
     /// Sample tickets for a PEX reply (or local diagnostics).
     pub fn sample_pex_peers(&self, exclude: EndpointId, limit: usize) -> Vec<PeerTicketInfo> {
-        let addrs = self.peer_addrs.lock().expect("peer_addrs lock");
-        let nats = self.peer_nats.lock().expect("peer_nats lock");
-        let regions = self.peer_regions.lock().expect("peer_regions lock");
-        let priority = self.priority_audit.lock().expect("priority_audit lock");
+        let addrs = self.peer_addrs.lock_safe();
+        let nats = self.peer_nats.lock_safe();
+        let regions = self.peer_regions.lock_safe();
+        let priority = self.priority_audit.lock_safe();
         pex::sample_pex_peers(
             &addrs,
             &nats,
@@ -1966,7 +2177,7 @@ impl Node {
 
     /// Random known peer address, if any.
     pub fn random_peer_addr(&self) -> Option<EndpointAddr> {
-        let map = self.peer_addrs.lock().expect("peer_addrs lock");
+        let map = self.peer_addrs.lock_safe();
         let mut peers: Vec<_> = map
             .iter()
             .filter(|(id, _)| **id != self.endpoint_id())
@@ -1981,19 +2192,22 @@ impl Node {
 
     /// Audit target: skip throttled peers; prefer priority-audit, then least-audited.
     pub fn random_audit_peer(&self) -> Option<EndpointAddr> {
-        let map = self.peer_addrs.lock().expect("peer_addrs lock").clone();
-        let priority = self.priority_audit.lock().expect("priority_audit lock").clone();
+        let map = self.peer_addrs.lock_safe().clone();
+        let priority = self.priority_audit.lock_safe().clone();
         let self_id = self.endpoint_id();
 
+        // Only peers that confirmed pinning something for us can be audited.
+        let assigned: HashSet<String> = self
+            .ledger
+            .assigned_peers()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let mut pool: Vec<(EndpointId, EndpointAddr)> = map
             .into_iter()
             .filter(|(id, _)| *id != self_id)
-            .filter(|(id, _)| {
-                !self
-                    .ledger
-                    .is_throttled(&id.to_string())
-                    .unwrap_or(true)
-            })
+            .filter(|(id, _)| assigned.contains(&id.to_string()))
+            .filter(|(id, _)| self.is_reputable_peer(id))
             .collect();
 
         let priority_pool: Vec<_> = pool
@@ -2027,6 +2241,17 @@ impl Node {
         Some(candidates.swap_remove(idx))
     }
 
+    /// A blob `peer` confirmed it pinned for us; the only kind it may be audited on.
+    pub fn random_assigned_hash(&self, peer: EndpointId) -> Result<Option<Hash>> {
+        self.ledger
+            .random_assignment(&peer.to_string())?
+            .map(|h| {
+                h.parse()
+                    .map_err(|e| anyhow::anyhow!("parse assigned hash: {e}"))
+            })
+            .transpose()
+    }
+
     /// Random pinned hash, if any.
     pub fn random_pin_hash(&self) -> Result<Option<Hash>> {
         let pins = self.storage.list_pins()?;
@@ -2053,10 +2278,8 @@ impl Node {
         if relay::needs_relay(self.nat.is_cgnat(), peer_cgnat) {
             // Remember without direct dial; data plane will use /graft/relay/1.
             self.remember_peer(addr);
-            info!(
-                "sim_event dial_block_cgnat peer={peer_id} (remembered, no direct dial)"
-            );
-            info!("sim_event peer_degree n={}", self.peer_count());
+            sim_info!("sim_event dial_block_cgnat peer={peer_id} (remembered, no direct dial)");
+            sim_info!("sim_event peer_degree n={}", self.peer_count());
             return Ok(());
         }
 
@@ -2068,6 +2291,7 @@ impl Node {
             &self.pow.nonce,
             self.pow.c1,
             self.pow.c2,
+            self.pow.hasher,
             self.nat.is_cgnat(),
             &self.region,
             &local_quic,
@@ -2089,21 +2313,21 @@ impl Node {
         info!(
             "connected to peer EndpointId={peer_id} (pow ok) peer_cgnat={peer_cgnat} region_scope={scope} rtt_ms={rtt:.1}"
         );
-        info!("sim_event peer_degree n={degree}");
+        sim_info!("sim_event peer_degree n={degree}");
         self.maybe_enqueue_onboard(peer_id);
         Ok(())
     }
 
     /// Queue work-first onboarding for a peer if needed (deduped).
     fn maybe_enqueue_onboard(&self, peer_id: EndpointId) {
-        if !self.work_first || self.leech || self.sybil_leech || self.relay_server_only {
+        if !self.work_first || self.adversary.leech() || self.relay_server_only {
             return;
         }
         let peer_str = peer_id.to_string();
         if self.ledger.is_onboarded(&peer_str).unwrap_or(true) {
             return;
         }
-        let mut inflight = self.onboard_inflight.lock().expect("onboard_inflight lock");
+        let mut inflight = self.onboard_inflight.lock_safe();
         if inflight.insert(peer_id) {
             let _ = self.onboard_tx.send(peer_id);
         }
@@ -2138,7 +2362,7 @@ impl Node {
             let mut last_err = None;
             let mut fetched = None;
             for relay_addr in candidates {
-                info!(
+                sim_info!(
                     "sim_event relay_fetch hash={hash} target={provider} via={}",
                     relay_addr.id
                 );
@@ -2234,54 +2458,45 @@ impl Node {
             .await
             .context("read local challenge slice")?;
 
+        // Our own copy is the reference; if it has rotted we must not blame the peer.
+        if !self.storage.verify_local(hash).await? {
+            self.counters.inc("audit.skip_local_damaged");
+            bail!("local copy of {hash} failed verification; not auditing {peer_id} with it");
+        }
+
         info!("auditing peer {peer_id} hash={hash} offset={offset} length={length}");
 
-        let outcome = match self
-            .endpoint()
-            .connect(peer, AUDIT_ALPN)
-            .await
-        {
-            Err(err) => {
-                warn!("audit connect timeout vs {peer_id}: {err:#}");
-                "timeout"
+        // Inconclusive answers (unreadable, refused, garbled) are re-verified a couple of
+        // times before they are held against the peer; definitive ones are never retried.
+        let (mut outcome, mut reason) =
+            audit::challenge_peer(self.endpoint(), peer.clone(), hash, &expected, offset).await;
+        for attempt in 1..=AUDIT_REVERIFY {
+            if !outcome.is_inconclusive() {
+                break;
             }
-            Ok(conn) => match conn.open_bi().await {
-                Err(err) => {
-                    warn!("audit open_bi timeout vs {peer_id}: {err:#}");
-                    "timeout"
-                }
-                Ok((send, recv)) => {
-                    match audit::run_challenge(send, recv, hash, &expected, offset).await {
-                        Ok((true, _, _)) => "pass",
-                        Ok((false, _, _)) => {
-                            warn!("audit digest mismatch vs {peer_id}");
-                            "mismatch"
-                        }
-                        Err(err) => {
-                            warn!("audit framing/transport timeout vs {peer_id}: {err:#}");
-                            "timeout"
-                        }
-                    }
-                }
-            },
-        };
+            self.counters.inc("audit.reverify");
+            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            (outcome, reason) =
+                audit::challenge_peer(self.endpoint(), peer.clone(), hash, &expected, offset).await;
+        }
+        let reason_str = reason.map(|r| r.as_str()).unwrap_or("none");
+        self.counters.inc(format!("audit.{}", outcome.as_str()));
+        sim_info!(
+            "sim_event audit_outcome peer={peer_id} hash={hash} outcome={} reason={reason_str}",
+            outcome.as_str()
+        );
 
         let snap = match outcome {
-            "pass" => {
-                info!("sim_event audit_pass peer={peer_id} hash={hash}");
-                self.priority_audit
-                    .lock()
-                    .expect("priority_audit lock")
-                    .remove(&peer_id);
-                self.recent_timeout
-                    .lock()
-                    .expect("recent_timeout lock")
-                    .remove(&peer_id);
+            AuditOutcome::Pass => {
+                sim_info!("sim_event audit_pass peer={peer_id} hash={hash}");
+                self.priority_audit.lock_safe().remove(&peer_id);
+                self.recent_timeout.lock_safe().remove(&peer_id);
                 self.ledger.record_audit_pass(&peer_id.to_string())?
             }
-            "mismatch" => {
+            // Definitive failures: the peer answered and the data was wrong or gone.
+            AuditOutcome::Mismatch | AuditOutcome::MissingBlob => {
                 let s = self.ledger.record_audit_mismatch(&peer_id.to_string())?;
-                info!(
+                sim_info!(
                     "sim_event audit_mismatch peer={peer_id} hash={hash} throttled=true trust={}",
                     s.trust_score
                 );
@@ -2293,13 +2508,31 @@ impl Node {
                 }
                 s
             }
-            _ => {
+            // Still inconclusive after re-verification: contain the peer; repeated
+            // containment escalates to a failure.
+            AuditOutcome::Unreadable | AuditOutcome::Refused | AuditOutcome::Indeterminate => {
+                let (s, escalated) = self.ledger.record_audit_contained(&peer_id.to_string())?;
+                self.counters.inc("audit.contained");
+                sim_info!(
+                    "sim_event audit_contained peer={peer_id} hash={hash} escalated={escalated} throttled={}",
+                    s.throttled
+                );
+                if escalated {
+                    self.counters.inc("audit.contained_escalated");
+                    if let Err(err) = self.whisper_mismatch(peer_id, hash).await {
+                        warn!("whisper_mismatch failed: {err:#}");
+                    }
+                    if let Err(err) = self.heal_replicate(hash, peer_id).await {
+                        warn!("heal_replicate after escalation failed: {err:#}");
+                    }
+                }
+                s
+            }
+            // An unreachable peer says nothing about the data it holds.
+            AuditOutcome::Offline => {
                 let s = self.ledger.record_audit_timeout(&peer_id.to_string())?;
-                self.recent_timeout
-                    .lock()
-                    .expect("recent_timeout lock")
-                    .insert(peer_id);
-                info!(
+                self.recent_timeout.lock_safe().insert(peer_id);
+                sim_info!(
                     "sim_event audit_timeout peer={peer_id} hash={hash} throttled={}",
                     s.throttled
                 );
@@ -2307,15 +2540,18 @@ impl Node {
             }
         };
 
-        let passed = outcome == "pass";
+        let passed = outcome.is_pass();
         info!(
-            "audit vs {peer_id}: outcome={outcome} trust={} throttled={}",
-            snap.trust_score, snap.throttled
+            "audit vs {peer_id}: outcome={} trust={} throttled={}",
+            outcome.as_str(),
+            snap.trust_score,
+            snap.throttled
         );
 
         Ok(AuditResult {
             passed,
-            outcome: outcome.to_string(),
+            outcome: outcome.as_str().to_string(),
+            reason: reason.map(|r| r.as_str().to_string()),
             peer_id: peer_id.to_string(),
             hash: hash.to_hex(),
             offset,
@@ -2336,7 +2572,7 @@ impl Node {
             .unwrap_or(0);
         let receipt = whisper::make_receipt(self.endpoint().secret_key(), suspect, hash, ts_ms);
 
-        let candidates = self.peer_addrs.lock().expect("peer_addrs lock").clone();
+        let candidates = self.peer_addrs.lock_safe().clone();
         let self_id = self.endpoint_id();
         let mut recipients: Vec<(EndpointId, EndpointAddr)> = Vec::new();
         for (id, addr) in candidates {
@@ -2366,7 +2602,7 @@ impl Node {
         for (peer_id, addr) in recipients {
             match whisper::send_whisper(self.endpoint(), addr, &receipt).await {
                 Ok(()) => {
-                    info!(
+                    sim_info!(
                         "sim_event whisper_sent peer={peer_id} suspect={suspect} hash={hash}"
                     );
                 }
@@ -2381,27 +2617,22 @@ impl Node {
     /// Pull `hash` onto a healthy peer (exclude throttled / whispered / timed-out); up to 3 tries.
     pub async fn heal_replicate(&self, hash: Hash, exclude: EndpointId) -> Result<()> {
         if !self.heal_allowed_for_hash(hash.as_bytes()) {
-            warn!("sim_event heal_pull fail hash={hash} reason=revoked");
+            sim_warn!("sim_event heal_pull fail hash={hash} reason=revoked");
             return Ok(());
         }
-        let candidates = self.peer_addrs.lock().expect("peer_addrs lock").clone();
-        let priority = self.priority_audit.lock().expect("priority_audit lock").clone();
-        let timed_out = self.recent_timeout.lock().expect("recent_timeout lock").clone();
+        let candidates = self.peer_addrs.lock_safe().clone();
+        let priority = self.priority_audit.lock_safe().clone();
+        let timed_out = self.recent_timeout.lock_safe().clone();
         let self_id = self.endpoint_id();
         let targets: Vec<(EndpointId, EndpointAddr)> = candidates
             .into_iter()
             .filter(|(id, _)| *id != self_id && *id != exclude)
             .filter(|(id, _)| !priority.contains(id))
             .filter(|(id, _)| !timed_out.contains(id))
-            .filter(|(id, _)| {
-                !self
-                    .ledger
-                    .is_throttled(&id.to_string())
-                    .unwrap_or(true)
-            })
+            .filter(|(id, _)| self.is_reputable_peer(id))
             .collect();
         if targets.is_empty() {
-            warn!("sim_event heal_pull fail hash={hash} reason=no_healthy_peer");
+            sim_warn!("sim_event heal_pull fail hash={hash} reason=no_healthy_peer");
             return Ok(());
         }
         let ranked = self.sort_addrs_by_rtt(targets.into_iter().map(|(_, a)| a).collect());
@@ -2422,16 +2653,15 @@ impl Node {
             .await;
             match reply {
                 Ok(ComputeReply { ok: true, .. }) => {
-                    info!("sim_event heal_pull ok peer={peer_str} hash={hash}");
+                    self.ledger.record_assignment(&peer_str, &hash.to_hex())?;
+                    sim_info!("sim_event heal_pull ok peer={peer_str} hash={hash}");
                     return Ok(());
                 }
                 Ok(ComputeReply {
                     ok: false, error, ..
                 }) => {
                     last_err = error.unwrap_or_else(|| "unknown".into());
-                    warn!(
-                        "heal_pull attempt fail peer={peer_str} hash={hash} err={last_err}"
-                    );
+                    warn!("heal_pull attempt fail peer={peer_str} hash={hash} err={last_err}");
                 }
                 Err(err) => {
                     last_err = format!("{err:#}");
@@ -2439,7 +2669,7 @@ impl Node {
                 }
             }
         }
-        warn!("sim_event heal_pull fail hash={hash} err={last_err}");
+        sim_warn!("sim_event heal_pull fail hash={hash} err={last_err}");
         Ok(())
     }
 
@@ -2458,24 +2688,15 @@ impl Node {
         let raw_hash = self.import_bytes(data).await?;
         info!("transcoding {raw_hash} (encrypted)");
         let secret = self.endpoint().secret_key().clone();
-        let n_vg = self
-            .vanguard_tickets
-            .lock()
-            .expect("vg tickets")
-            .len()
-            .max(5);
-        let threshold = self
-            .vanguard
-            .lock()
-            .expect("vg")
-            .threshold
-            .max(DEFAULT_THRESHOLD);
+        let plan = self.plan_escrow();
+        let holder_ids: Vec<[u8; 32]> = plan.holders.iter().map(|h| *h.id.as_bytes()).collect();
+        let threshold = plan.threshold;
         let local = compute::transcode_local_encrypted(
             &self.storage,
             &self.work_dir,
             raw_hash,
             &secret,
-            n_vg,
+            &holder_ids,
             threshold,
             meta.clone(),
         )
@@ -2485,44 +2706,43 @@ impl Node {
             // Heavy job on a node with no NVENC/VAAPI: offload, never run software.
             Err(err) if err.downcast_ref::<compute::HeavyNeedsHw>().is_some() => {
                 info!("{err:#}; offloading to a compute peer");
-                self.transcode_via_peer(raw_hash, &secret, n_vg, threshold, meta, err)
+                self.transcode_via_peer(raw_hash, &secret, &holder_ids, threshold, meta, err)
                     .await?
             }
             Err(err) => return Err(err),
         };
         let hashes: Vec<[u8; 32]> = enc.segments.iter().map(|s| s.hash).collect();
-        self.vanguard.lock().expect("vg").register_video(
+        self.vanguard.lock_safe().register_video(
             enc.video_id.clone(),
             *secret.public().as_bytes(),
             hashes.clone(),
             0,
         );
-        if self.bad_uploader {
-            self.flags.lock().expect("flags").mark_bad(&enc.video_id);
+        if self.adversary.bad_uploader() {
+            self.flags.lock_safe().mark_bad(&enc.video_id);
         }
-        let _ = self
-            .escrow_shares(&enc.video_id, enc.shares.clone(), hashes.clone())
-            .await;
+        let capsule = enc
+            .capsule
+            .as_ref()
+            .context("encrypted publish produced no capsule")?;
+        self.escrow_shares(capsule, enc.shares.clone(), hashes.clone())
+            .await
+            .context("escrow key shares")?;
 
         let mut all_hashes = hashes;
         all_hashes.push(enc.manifest_hash);
         if enc.capsule_hash != [0u8; 32] {
             all_hashes.push(enc.capsule_hash);
         }
-        if let Some(ref th) = enc.thumbnail_hash {
-            if let Ok(h) = th.parse::<Hash>() {
-                all_hashes.push(*h.as_bytes());
-            }
+        if let Some(ref th) = enc.thumbnail_hash
+            && let Ok(h) = th.parse::<Hash>()
+        {
+            all_hashes.push(*h.as_bytes());
         }
         let worker_id = self.endpoint_id().to_string();
         self.replicate_hashes(&all_hashes, &worker_id).await?;
 
-        let creator = secret
-            .public()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let creator = hex::encode(secret.public().as_bytes());
         let ann = crate::whisper::ContentAnnounce {
             content_id: enc.video_id.clone(),
             manifest_hash: Hash::from_bytes(enc.manifest_hash).to_hex(),
@@ -2533,10 +2753,7 @@ impl Node {
         };
         self.remember_announce(ann.clone());
         let _ = self.fanout_announce(ann).await;
-        self.unpinned
-            .lock()
-            .expect("unpinned")
-            .remove(&enc.video_id);
+        self.unpinned.lock_safe().remove(&enc.video_id);
 
         info!(
             "upload_and_transcode done raw={raw_hash} manifest={} worker={worker_id} bytes={} video={}",
@@ -2565,28 +2782,139 @@ impl Node {
 
     pub fn remember_announce(&self, ann: crate::whisper::ContentAnnounce) {
         self.content_announces
-            .lock()
-            .expect("announces")
+            .lock_safe()
             .insert(ann.content_id.clone(), ann);
     }
 
     pub async fn fanout_announce(&self, ann: crate::whisper::ContentAnnounce) -> Result<()> {
-        let peers: Vec<_> = self
-            .peer_addrs
-            .lock()
-            .expect("peer_addrs")
-            .values()
-            .cloned()
-            .take(8)
-            .collect();
+        use rand::seq::SliceRandom;
+        let mut peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        // Sample uniformly instead of taking whichever peers the map yields
+        // first, so a swarm larger than the cap does not systematically
+        // starve the same peers.
+        peers.shuffle(&mut rand::rng());
+        peers.truncate(ANNOUNCE_FANOUT);
+        let mut sends = tokio::task::JoinSet::new();
         for peer in peers {
-            let _ = crate::whisper::send_envelope(
-                self.endpoint(),
-                peer,
-                crate::whisper::WhisperEnvelope::ContentAnnounce(ann.clone()),
+            let endpoint = self.endpoint().clone();
+            let ann = ann.clone();
+            sends.spawn(async move {
+                let target = peer.id;
+                let sent = tokio::time::timeout(
+                    ANNOUNCE_SEND_TIMEOUT,
+                    crate::whisper::send_envelope(
+                        &endpoint,
+                        peer,
+                        crate::whisper::WhisperEnvelope::ContentAnnounce(ann),
+                    ),
+                )
+                .await;
+                (target, sent)
+            });
+        }
+        let (mut delivered, mut failed) = (0usize, 0usize);
+        while let Some(joined) = sends.join_next().await {
+            match joined {
+                Ok((_, Ok(Ok(())))) => delivered += 1,
+                Ok((target, Ok(Err(err)))) => {
+                    failed += 1;
+                    warn!("content announce to {target} failed: {err:#}");
+                }
+                Ok((target, Err(_))) => {
+                    failed += 1;
+                    warn!("content announce to {target} timed out");
+                }
+                Err(err) => {
+                    failed += 1;
+                    warn!("content announce task failed: {err}");
+                }
+            }
+        }
+        for _ in 0..delivered {
+            self.counters.inc("announce.delivered");
+        }
+        for _ in 0..failed {
+            self.counters.inc("announce.failed");
+        }
+        // Piggy-back BarterCast edge gossip on the same fanout.
+        let _ = self.gossip_reputation().await;
+        Ok(())
+    }
+
+    /// Refresh the subjective reputation graph from the local ledger and return
+    /// a gossip payload of the strongest edges.
+    pub fn reputation_gossip(&self) -> Vec<FlowReport> {
+        let self_id = *self.endpoint().id().as_bytes();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut view = self.reputation.lock_safe();
+        if let Ok(rows) = self.ledger.list_peers() {
+            for row in rows {
+                let Ok(bytes) = hex::decode(&row.node_id) else {
+                    continue;
+                };
+                if bytes.len() != 32 {
+                    continue;
+                }
+                let mut peer = [0u8; 32];
+                peer.copy_from_slice(&bytes);
+                if row.bytes_served > 0 {
+                    view.observe(self_id, peer, row.bytes_served, now);
+                }
+                if row.bytes_received > 0 {
+                    view.observe(peer, self_id, row.bytes_received, now);
+                }
+            }
+        }
+        view.gossip_payload(&self_id, MAX_REPORTS)
+    }
+
+    /// Blend BarterCast score into the peer's trust for gating decisions.
+    /// A cold-start leech (negative flow) is treated as lower-trust; a transitive
+    /// contributor can clear the soft threshold even with a default ledger score.
+    pub fn effective_trust(&self, peer_id: &iroh::EndpointId) -> u64 {
+        let ledger = self
+            .ledger
+            .peer_snapshot(&peer_id.to_string())
+            .map(|s| s.trust_score)
+            .unwrap_or(50);
+        let self_id = *self.endpoint().id().as_bytes();
+        let peer = *peer_id.as_bytes();
+        let rep = self.reputation.lock_safe().trust_units(&self_id, &peer);
+        // 70% ledger, 30% BarterCast — keeps audit-driven trust primary.
+        ((ledger * 7) + (rep * 3)) / 10
+    }
+
+    pub fn ingest_flow_reports(&self, reports: &[FlowReport]) {
+        self.reputation.lock_safe().ingest_reports(reports);
+    }
+
+    /// True when the peer is not throttled and has non-trivial effective trust.
+    fn is_reputable_peer(&self, id: &EndpointId) -> bool {
+        if self.ledger.is_throttled(&id.to_string()).unwrap_or(true) {
+            return false;
+        }
+        self.effective_trust(id) >= 25
+    }
+
+    /// Push a bounded set of flow reports to currently connected peers.
+    pub async fn gossip_reputation(&self) -> Result<()> {
+        let reports = self.reputation_gossip();
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        let env = crate::whisper::WhisperEnvelope::FlowReports(reports);
+        for addr in peers.into_iter().take(16) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::whisper::send_envelope(self.endpoint(), addr, env.clone()),
             )
             .await;
         }
+        self.counters.inc("reputation.gossip");
         Ok(())
     }
 
@@ -2604,7 +2932,7 @@ impl Node {
             self.ticket().to_string()
         };
 
-        let candidates = self.peer_addrs.lock().expect("peer_addrs lock").clone();
+        let candidates = self.peer_addrs.lock_safe().clone();
         for (peer_id, addr) in candidates {
             if holders.len() >= REPLICATION_FACTOR {
                 break;
@@ -2631,6 +2959,10 @@ impl Node {
             .await;
             match reply {
                 Ok(ComputeReply { ok: true, .. }) => {
+                    for h in hashes {
+                        self.ledger
+                            .record_assignment(&peer_str, &Hash::from_bytes(*h).to_hex())?;
+                    }
                     holders.insert(peer_str);
                 }
                 Ok(ComputeReply {
@@ -2657,13 +2989,7 @@ impl Node {
             return Ok(bytes);
         }
 
-        let peers: Vec<EndpointAddr> = self
-            .peer_addrs
-            .lock()
-            .expect("peer_addrs lock")
-            .values()
-            .cloned()
-            .collect();
+        let peers: Vec<EndpointAddr> = self.peer_addrs.lock_safe().values().cloned().collect();
         let peers = self.sort_addrs_by_rtt(peers);
 
         for peer in peers {
@@ -2706,12 +3032,12 @@ impl Node {
     /// Non-throttled peers that may accept a transcode job, in stable id order.
     /// Capability is not advertised: a CPU-only peer refuses heavy jobs itself.
     fn transcode_worker_candidates(&self) -> Vec<(EndpointId, EndpointAddr)> {
-        let addrs = self.peer_addrs.lock().expect("peer_addrs lock").clone();
+        let addrs = self.peer_addrs.lock_safe().clone();
         let mut ids: Vec<EndpointId> = addrs.keys().copied().collect();
         ids.sort();
         ids.into_iter()
             .filter(|id| *id != self.endpoint_id())
-            .filter(|id| !self.ledger.is_throttled(&id.to_string()).unwrap_or(true))
+            .filter(|id| self.is_reputable_peer(id))
             .filter_map(|id| addrs.get(&id).map(|a| (id, a.clone())))
             .collect()
     }
@@ -2722,7 +3048,7 @@ impl Node {
         &self,
         raw_hash: Hash,
         secret: &SecretKey,
-        n_vanguards: usize,
+        holders: &[[u8; 32]],
         threshold: usize,
         meta: compute::PublishMeta,
         local_err: anyhow::Error,
@@ -2770,7 +3096,7 @@ impl Node {
                         raw_hash,
                         remote,
                         secret,
-                        n_vanguards,
+                        holders,
                         threshold,
                         meta,
                     )
@@ -2789,7 +3115,7 @@ impl Node {
     }
 
     fn peer_addr_for_id_str(&self, id: &str) -> Option<EndpointAddr> {
-        let map = self.peer_addrs.lock().expect("peer_addrs lock");
+        let map = self.peer_addrs.lock_safe();
         map.iter()
             .find(|(k, _)| k.to_string() == id)
             .map(|(_, v)| v.clone())
@@ -2819,9 +3145,7 @@ async fn fetch_via_temp_store(
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).context("create temp FsStore dir")?;
-    let tmp_store = FsStore::load(&tmp)
-        .await
-        .context("open temp FsStore")?;
+    let tmp_store = FsStore::load(&tmp).await.context("open temp FsStore")?;
     let conn = endpoint
         .connect(peer, iroh_blobs::ALPN)
         .await
@@ -2845,16 +3169,14 @@ async fn fetch_via_temp_store(
         .await
         .map_err(|e| anyhow::anyhow!("re-import after poison bypass: {e}"))?;
     if tag.hash != hash {
-        bail!(
-            "re-import hash mismatch: expected {hash}, got {}",
-            tag.hash
-        );
+        bail!("re-import hash mismatch: expected {hash}, got {}", tag.hash);
     }
     storage.pin(hash, size)?;
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(bytes)
 }
 
+#[cfg(feature = "sim")]
 fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
     tokio::spawn(async move {
         let mut logged: BTreeSet<String> = BTreeSet::new();
@@ -2873,21 +3195,27 @@ fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
                     .join("blobs")
                     .join("data")
                     .join(format!("{}.data", pin.hash));
+                // Whatever the store does with the payload, this node's ranged reads (and
+                // so its audit answers) now return zeros.
+                if let Ok(hash) = pin.hash.parse::<Hash>() {
+                    storage.sim_corrupt(hash);
+                }
                 if !path.exists() {
+                    if logged.insert(pin.hash.clone()) {
+                        sim_info!("sim_event corruptor_zero hash={} inline=true", pin.hash);
+                    }
                     continue;
                 }
-                let size = pin.size.max(
-                    std::fs::metadata(&path)
-                        .map(|m| m.len())
-                        .unwrap_or(0),
-                );
+                let size = pin
+                    .size
+                    .max(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
                 let zeros = vec![0u8; size as usize];
                 if let Err(err) = std::fs::write(&path, &zeros) {
                     warn!("corruptor_zero fail hash={} err={err}", pin.hash);
                     continue;
                 }
                 if logged.insert(pin.hash.clone()) {
-                    info!("sim_event corruptor_zero hash={}", pin.hash);
+                    sim_info!("sim_event corruptor_zero hash={}", pin.hash);
                 }
             }
         }
@@ -2896,6 +3224,20 @@ fn spawn_corruptor(storage: Arc<BlobStorage>, data_dir: PathBuf) {
 
 const ONBOARD_PIN_MAX_BYTES: u64 = 256 * 1024;
 
+/// How an onboarding attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardOutcome {
+    Onboarded,
+    /// We hold nothing to push yet; not the peer's fault, retried once we do.
+    NothingToPush,
+    Failed,
+}
+
+/// Exponential retry delay after `fails` consecutive onboarding failures.
+fn onboard_backoff(fails: u32) -> Duration {
+    Duration::from_secs((1u64 << fails.min(6)).min(60))
+}
+
 /// Push a small pin to `peer_id`, audit it, and mark onboarded on pass.
 async fn run_onboard_peer(
     endpoint: &Endpoint,
@@ -2903,26 +3245,24 @@ async fn run_onboard_peer(
     ledger: &ReciprocityLedger,
     peer_addrs: &Mutex<HashMap<EndpointId, EndpointAddr>>,
     inflight: &Mutex<HashSet<EndpointId>>,
+    counters: &Counters,
     provider_ticket: &str,
     peer_id: EndpointId,
-) -> Result<()> {
+) -> Result<OnboardOutcome> {
     let peer_str = peer_id.to_string();
     let finish = || {
-        inflight
-            .lock()
-            .expect("onboard_inflight lock")
-            .remove(&peer_id);
+        inflight.lock_safe().remove(&peer_id);
     };
 
     if ledger.is_onboarded(&peer_str).unwrap_or(false) {
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::Onboarded);
     }
 
     // Prefer a remembered ticket addr; fall back to id-only (iroh may reuse
     // the path from the peer's recent inbound connection).
     let addr = {
-        let map = peer_addrs.lock().expect("peer_addrs lock");
+        let map = peer_addrs.lock_safe();
         map.get(&peer_id)
             .cloned()
             .unwrap_or_else(|| EndpointAddr::new(peer_id))
@@ -2930,9 +3270,10 @@ async fn run_onboard_peer(
 
     let pins = storage.list_pins()?;
     if pins.is_empty() {
-        warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        counters.inc("onboard.defer.no_pins");
+        sim_info!("sim_event onboard_defer peer={peer_str} reason=no_pins");
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::NothingToPush);
     }
     let pin = pins
         .iter()
@@ -2940,9 +3281,10 @@ async fn run_onboard_peer(
         .min_by_key(|p| p.size)
         .or_else(|| pins.iter().filter(|p| p.size > 0).min_by_key(|p| p.size));
     let Some(pin) = pin else {
-        warn!("sim_event onboard_fail peer={peer_str} reason=no_pins");
+        counters.inc("onboard.defer.no_pins");
+        sim_info!("sim_event onboard_defer peer={peer_str} reason=no_pins");
         finish();
-        return Ok(());
+        return Ok(OnboardOutcome::NothingToPush);
     };
     let hash: Hash = pin
         .hash
@@ -2959,21 +3301,25 @@ async fn run_onboard_peer(
     )
     .await;
     match reply {
-        Ok(ComputeReply { ok: true, .. }) => {}
+        Ok(ComputeReply { ok: true, .. }) => {
+            ledger.record_assignment(&peer_str, &hash.to_hex())?;
+        }
         Ok(ComputeReply {
             ok: false, error, ..
         }) => {
-            warn!(
-                "sim_event onboard_fail peer={peer_str} reason=pull err={}",
+            counters.inc("onboard.fail.pull_rejected");
+            sim_warn!(
+                "sim_event onboard_fail peer={peer_str} reason=pull_rejected err={}",
                 error.unwrap_or_else(|| "unknown".into())
             );
             finish();
-            return Ok(());
+            return Ok(OnboardOutcome::Failed);
         }
         Err(err) => {
-            warn!("sim_event onboard_fail peer={peer_str} reason=pull err={err:#}");
+            counters.inc("onboard.fail.pull_transport");
+            sim_warn!("sim_event onboard_fail peer={peer_str} reason=pull_transport err={err:#}");
             finish();
-            return Ok(());
+            return Ok(OnboardOutcome::Failed);
         }
     }
 
@@ -2981,43 +3327,35 @@ async fn run_onboard_peer(
         Some(s) => s,
         None => storage.get_bytes(hash).await?.len() as u64,
     };
+    if !storage.verify_local(hash).await? {
+        counters.inc("onboard.skip_local_damaged");
+        finish();
+        return Ok(OnboardOutcome::NothingToPush);
+    }
     let (offset, length) = audit::pick_challenge_range(size)?;
     let expected = storage
         .read_range(hash, offset, length as u64)
         .await
         .context("onboard audit read local slice")?;
 
-    let outcome = match endpoint.connect(addr, AUDIT_ALPN).await {
-        Err(err) => {
-            warn!("onboard audit connect fail peer={peer_str}: {err:#}");
-            "timeout"
-        }
-        Ok(conn) => match conn.open_bi().await {
-            Err(err) => {
-                warn!("onboard audit open_bi fail peer={peer_str}: {err:#}");
-                "timeout"
-            }
-            Ok((send, recv)) => {
-                match audit::run_challenge(send, recv, hash, &expected, offset).await {
-                    Ok((true, _, _)) => "pass",
-                    Ok((false, _, _)) => "mismatch",
-                    Err(err) => {
-                        warn!("onboard audit framing fail peer={peer_str}: {err:#}");
-                        "timeout"
-                    }
-                }
-            }
-        },
-    };
-
-    if outcome == "pass" {
+    let (outcome, reason) = audit::challenge_peer(endpoint, addr, hash, &expected, offset).await;
+    counters.inc(format!("onboard.audit.{}", outcome.as_str()));
+    let result = if outcome.is_pass() {
         ledger.mark_onboarded(&peer_str)?;
-        info!("sim_event onboard_pass peer={peer_str} hash={hash}");
+        counters.inc("onboard.pass");
+        sim_info!("sim_event onboard_pass peer={peer_str} hash={hash}");
+        OnboardOutcome::Onboarded
     } else {
-        warn!("sim_event onboard_fail peer={peer_str} reason=audit outcome={outcome}");
-    }
+        counters.inc(format!("onboard.fail.audit_{}", outcome.as_str()));
+        sim_warn!(
+            "sim_event onboard_fail peer={peer_str} reason=audit_{} responder={}",
+            outcome.as_str(),
+            reason.map(|r| r.as_str()).unwrap_or("none")
+        );
+        OnboardOutcome::Failed
+    };
     finish();
-    Ok(())
+    Ok(result)
 }
 
 fn spawn_provider_gate(
@@ -3060,9 +3398,9 @@ fn spawn_provider_gate(
                     let mut need_onboard: Option<EndpointId> = None;
                     let allowed = if refuse_serve || seeding_paused.load(Ordering::Relaxed) {
                         if seeding_paused.load(Ordering::Relaxed) {
-                            info!("sim_event seeding_paused_refuse_get peer={peer:?}");
+                            sim_info!("sim_event seeding_paused_refuse_get peer={peer:?}");
                         } else {
-                            info!("sim_event leech_refuse_get peer={peer:?}");
+                            sim_info!("sim_event leech_refuse_get peer={peer:?}");
                         }
                         false
                     } else {
@@ -3071,10 +3409,7 @@ fn spawn_provider_gate(
                                 let peer_str = peer_id.to_string();
                                 // While we are pushing a pin for onboarding, allow
                                 // the newbie's fetch of that pin through the gate.
-                                let inflight_now = onboard_inflight
-                                    .lock()
-                                    .expect("onboard_inflight lock")
-                                    .contains(&peer_id);
+                                let inflight_now = onboard_inflight.lock_safe().contains(&peer_id);
                                 if inflight_now {
                                     true
                                 } else {
@@ -3094,8 +3429,7 @@ fn spawn_provider_gate(
                         }
                     };
                     if let Some(peer_id) = need_onboard {
-                        let mut inflight =
-                            onboard_inflight.lock().expect("onboard_inflight lock");
+                        let mut inflight = onboard_inflight.lock_safe();
                         if inflight.insert(peer_id) {
                             let _ = onboard_tx.send(peer_id);
                         }
@@ -3111,31 +3445,27 @@ fn spawn_provider_gate(
                     };
                     msg.tx.send(res).await.ok();
 
-                    if allowed {
-                        if let Some(peer_id) = peer {
-                            let ledger = ledger.clone();
-                            let mut updates = msg.rx;
-                            tokio::spawn(async move {
-                                while let Ok(Some(update)) = updates.recv().await {
-                                    if let RequestUpdate::Completed(done) = update {
-                                        let served = done.stats.payload_bytes_sent;
-                                        if served > 0 {
-                                            if let Err(err) =
-                                                ledger.record_served(&peer_id.to_string(), served)
-                                            {
-                                                warn!(
-                                                    "failed to record bytes_served for {peer_id}: {err:#}"
-                                                );
-                                            } else {
-                                                info!(
-                                                    "recorded bytes_served={served} to {peer_id}"
-                                                );
-                                            }
+                    if allowed && let Some(peer_id) = peer {
+                        let ledger = ledger.clone();
+                        let mut updates = msg.rx;
+                        tokio::spawn(async move {
+                            while let Ok(Some(update)) = updates.recv().await {
+                                if let RequestUpdate::Completed(done) = update {
+                                    let served = done.stats.payload_bytes_sent;
+                                    if served > 0 {
+                                        if let Err(err) =
+                                            ledger.record_served(&peer_id.to_string(), served)
+                                        {
+                                            warn!(
+                                                "failed to record bytes_served for {peer_id}: {err:#}"
+                                            );
+                                        } else {
+                                            info!("recorded bytes_served={served} to {peer_id}");
                                         }
                                     }
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                 }
                 _ => {}
@@ -3155,18 +3485,6 @@ fn short_id(s: &str) -> String {
     }
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn build_comment_tree(
     store: &crate::comments::CommentStore,
     comments: &[crate::comments::Comment],
@@ -3177,7 +3495,8 @@ fn build_comment_tree(
     let mut order: Vec<[u8; 32]> = Vec::new();
     for c in comments {
         let h = comment_hash(c);
-        let hidden = store.is_hidden(&h) || store.spam_weight(&h) >= crate::comments::SPAM_WEIGHT_THRESHOLD;
+        let hidden =
+            store.is_hidden(&h) || store.spam_weight(&h) >= crate::comments::SPAM_WEIGHT_THRESHOLD;
         if hidden && !show_hidden {
             continue;
         }
@@ -3185,9 +3504,9 @@ fn build_comment_tree(
         nodes.insert(
             h,
             CommentNode {
-                msg_hash: h.iter().map(|b| format!("{b:02x}")).collect(),
-                parent_msg_hash: parent.iter().map(|b| format!("{b:02x}")).collect(),
-                author_pubkey: c.author_pubkey.iter().map(|b| format!("{b:02x}")).collect(),
+                msg_hash: hex::encode(h),
+                parent_msg_hash: hex::encode(parent),
+                author_pubkey: hex::encode(c.author_pubkey),
                 body: c.body.clone(),
                 ts_ms: c.ts_ms,
                 upvotes: store.upvote_sum(&h),
@@ -3205,16 +3524,16 @@ fn build_comment_tree(
             .find(|c| comment_hash(c) == *h)
             .map(|c| c.parent_msg_hash)
             .unwrap_or(zero);
-        if parent == zero || !nodes.contains_key(&parent) {
-            if let Some(n) = nodes.remove(h) {
-                roots.push(n);
-            }
+        if (parent == zero || !nodes.contains_key(&parent))
+            && let Some(n) = nodes.remove(h)
+        {
+            roots.push(n);
         }
     }
     // Attach remaining as replies to parents still in map or as roots.
     let leftover: Vec<_> = nodes.drain().collect();
     for (h, node) in leftover {
-        let parent = parse_hex32(&node.parent_msg_hash).unwrap_or(zero);
+        let parent = crate::util::parse_hex32(&node.parent_msg_hash).unwrap_or(zero);
         let mut attached = false;
         for root in &mut roots {
             if attach_reply(root, parent, node.clone()) {
@@ -3227,15 +3546,15 @@ fn build_comment_tree(
             roots.push(node);
         }
     }
-    roots.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms));
+    roots.sort_by_key(|a| a.ts_ms);
     roots
 }
 
 fn attach_reply(node: &mut CommentNode, parent: [u8; 32], child: CommentNode) -> bool {
-    let mine = parse_hex32(&node.msg_hash).unwrap_or([0u8; 32]);
+    let mine = crate::util::parse_hex32(&node.msg_hash).unwrap_or([0u8; 32]);
     if mine == parent {
         node.replies.push(child);
-        node.replies.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms));
+        node.replies.sort_by_key(|a| a.ts_ms);
         return true;
     }
     for r in &mut node.replies {
@@ -3261,4 +3580,40 @@ pub fn parse_peer_addr(s: &str) -> Result<EndpointAddr> {
         .parse()
         .with_context(|| format!("parse socket addr from {addr_part}"))?;
     Ok(EndpointAddr::from_parts(id, [TransportAddr::Ip(sock)]))
+}
+
+/// Chosen escrow holders and the reconstruction threshold.
+struct EscrowPlan {
+    holders: Vec<EndpointAddr>,
+    threshold: usize,
+}
+
+/// Resolves escrow holder ids to dialable addresses from the peer book.
+struct PeerDirectory {
+    peer_addrs: Arc<Mutex<HashMap<EndpointId, EndpointAddr>>>,
+    tickets: Arc<Mutex<Vec<EndpointAddr>>>,
+}
+
+impl HolderDirectory for PeerDirectory {
+    fn addr_of(&self, holder: &[u8; 32]) -> Option<EndpointAddr> {
+        let id = EndpointId::from_bytes(holder).ok()?;
+        if let Some(addr) = self.peer_addrs.lock_safe().get(&id) {
+            return Some(addr.clone());
+        }
+        if let Some(addr) = self.tickets.lock_safe().iter().find(|a| a.id == id) {
+            return Some(addr.clone());
+        }
+        Some(EndpointAddr::new(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_backoff_doubles_up_to_a_minute() {
+        let secs: Vec<u64> = (1..=9).map(|n| onboard_backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![2, 4, 8, 16, 32, 60, 60, 60, 60]);
+    }
 }

@@ -30,7 +30,7 @@ flowchart LR
         ledger[reciprocity - SQLite ledger]
         compute[compute - ffmpeg jobs]
         manifest[manifest - encrypted HLS]
-        vanguard[vanguard - Shamir escrow]
+        vanguard[vanguard - escrow holders]
         audit[audit - proof of storage]
         pow[pow - identity PoW]
         comments[comments and moderation]
@@ -65,17 +65,21 @@ node inside the app.
 | `src/p2p.rs` | iroh `Endpoint` and `iroh-blobs` setup, peer management, connection gating, audit and publish orchestration. |
 | `src/storage.rs` | Quota-enforced blob store on `iroh-blobs` `FsStore`; pins assigned hashes. |
 | `src/reciprocity.rs` | Barter ledger in SQLite: bytes and compute served/received per peer, audit counters, trust score, throttling, onboarding. |
-| `src/audit.rs` | Proof-of-storage challenges (`/graft/audit/1`): random byte-range BLAKE3 checks against a peer's pinned blobs. |
+| `src/reputation.rs` | BarterCast-style subjective max-flow reputation over the reciprocity ledger, gossiped as bounded flow reports on whisper. Blended into peer selection via `effective_trust`. |
+| `src/audit.rs` | Proof-of-storage challenges (`/graft/audit/2`): random byte-range BLAKE3 checks against a peer's pinned blobs. Responders say why they could not answer (`not_found`, `short_read`, `read_error`, `refused`, `bad_request`); challengers classify each attempt as `pass`, `mismatch`, `missing_blob`, `unreadable`, `refused`, `offline` or `indeterminate` and count it in `NodeStatus.counters`. A peer is only audited on blobs it confirmed pinning for us (`peer_assignments` in the ledger); a definitive `mismatch`/`missing_blob` throttles it, an unreachable peer (`offline`) costs nothing, and inconclusive answers are re-verified twice and then "contained" (three in a row count as a failure) (`audit.*`, `onboard.*`, `audit_responder.*`). |
 | `src/pow.rs` | Two-stage proof-of-work identity (`/graft/id/1`): static `c1` on the node id, dynamic `c2` on node id plus nonce. |
 | `src/compute.rs` | Distributed ffmpeg HLS transcode jobs (`/graft/compute/1`); hardware encoder selection. |
-| `src/manifest.rs` | Encrypted HLS manifests, creator-signed key capsules, playback leases. |
-| `src/vanguard.rs` | Vanguard quorum: Shamir secret sharing over GF(256), moderation state, lease co-signing. |
+| `src/manifest.rs` | Encrypted HLS manifests and creator-signed key capsules (commitments and holder set, never key material). |
+| `src/escrow.rs` | Feldman verifiable secret sharing (`vsss-rs`, ristretto255) of per-video content keys. |
+| `src/lease.rs` | Playback leases (`/graft/lease/1`): viewer-bound encrypted share delivery, grant verification, key reconstruction. |
+| `src/vanguard_registry.rs` | Signed, epoch-based vanguard membership. New members need `effective_trust >= 70`; rotation marks a proactive share-refresh for subsequent publishes. |
+| `src/vanguard.rs` | Vanguard escrow-share custody and per-video moderation state (`Active` / `Paused` / `Revoked`). |
 | `src/moderation.rs` | Reciprocity-weighted community flags and provisional pause. |
 | `src/comments.rs` | Signed, append-only per-video comment log (`/graft/comments/1`) with hide, vote and spam messages. |
 | `src/whisper.rs` | Small gossip channel (`/graft/whisper/1`) for audit mismatches, moderation, flags and escrow. |
 | `src/pex.rs` | Bounded peer exchange (`/graft/pex/1`) that grows the mesh toward `--target-peers`. |
 | `src/relay.rs` | Application-layer circuit relay (`/graft/relay/1`) for CGNAT-to-CGNAT paths. |
-| `src/gateway.rs` | Axum control plane: JSON API, HLS decryption and serving. Loopback by default. |
+| `src/gateway.rs` | Two Axum listeners: a minimal peer-facing discovery server and the token-protected loopback control plane (JSON API, HLS decryption and serving). |
 | `src/sim_driver.rs` | In-process autonomous workload used by the Shadow simulations. |
 | `client/` | Tauri v2 desktop app (TypeScript UI, Rust shell, embedded libVLC). |
 | `sim/` | Shadow topology generator, result parser, fixtures. |
@@ -83,7 +87,7 @@ node inside the app.
 | `web/` | Static browser player page and vendored `hls.js`. |
 
 All peer-to-peer protocols run over QUIC (iroh) with a distinct ALPN per
-protocol: blobs, audit, compute, comments, whisper, pex, relay and identity.
+protocol: blobs, audit, compute, comments, whisper, pex, relay, lease and identity.
 
 ## Transport and storage
 
@@ -134,39 +138,85 @@ Published video is transcoded to HLS and encrypted segment by segment:
 - **Cipher.** XChaCha20-Poly1305 with a per-video 32-byte key and a unique
   24-byte nonce per segment, derived from a per-video seed and the segment
   index (`src/manifest.rs`). Storage peers only ever hold ciphertext.
-- **Key capsule.** A creator-signed `KeyCapsule` binds the video id, sequence
-  number, nonce schedule and a commitment to the escrow shares.
-- **Shamir escrow.** The video key is split with Shamir secret sharing over
-  GF(256) (`src/vanguard.rs`), by default 3-of-5, and the shares are held by
-  *vanguard* nodes. No single vanguard can decrypt.
-- **Playback lease.** To watch, a client asks the vanguards for a short-lived
-  `PlaybackLease` that carries the reconstructed key and is co-signed by a
-  quorum. The gateway decrypts segments for the local player using the lease.
+- **Key capsule.** A creator-signed `KeyCapsule` binds the video id, nonce
+  schedule, the Feldman commitments of the escrow polynomial and the list of
+  escrow holders (share `i` belongs to `holders[i - 1]`). The video id is
+  derived from the creator key and the first commitment, so a capsule cannot
+  be filed under someone else's video. The capsule contains no key material.
+- **Verifiable escrow.** The content key is derived from a random ristretto255
+  scalar that the creator splits with Feldman VSS (`src/escrow.rs`), by default
+  3-of-5. Each share is checked against the capsule's commitments before it is
+  stored or used, so a malicious holder cannot silently poison reconstruction.
+  The creator discards the secret after dealing; it is never written to disk
+  and is not part of the manifest.
+- **Playback lease.** To watch, a viewer generates an ephemeral ristretto key
+  and asks the capsule's holders over `/graft/lease/1`. A holder refuses unless
+  the video is `Active`; otherwise it encrypts its share to the viewer's key
+  (ECDH plus XChaCha20-Poly1305) and signs a 60 s grant. The viewer accepts a
+  grant only if the signer is the capsule holder for that share index, it is
+  fresh, the share decrypts and the share verifies against the commitments.
+  With the threshold number of valid shares the viewer reconstructs the key in
+  memory; it is cached only until the lease expires and never persisted. A
+  node that publishes with fewer holders than the threshold degrades to
+  requiring every holder, itself included, so a lone node can still play its
+  own video but the key is never available without the holders it named.
 
 ```mermaid
 sequenceDiagram
     participant Creator
-    participant Vanguards
+    participant Holders as Escrow holders (vanguards)
     participant Storage as Storage peers
     participant Viewer
-    Creator->>Creator: transcode to HLS, encrypt segments
-    Creator->>Storage: push ciphertext blobs
-    Creator->>Vanguards: distribute Shamir shares plus signed capsule
-    Viewer->>Storage: fetch manifest and ciphertext
-    Viewer->>Vanguards: request playback lease
-    Vanguards-->>Viewer: quorum co-signed lease with key
-    Viewer->>Viewer: decrypt and play
+    Creator->>Creator: transcode to HLS, deal key (Feldman), encrypt segments
+    Creator->>Storage: push ciphertext blobs and signed capsule
+    Creator->>Holders: share i plus signed capsule (verified on receipt)
+    Viewer->>Storage: fetch manifest, capsule and ciphertext
+    Viewer->>Holders: lease request with ephemeral key
+    Holders-->>Viewer: signed grant carrying share encrypted to the viewer
+    Viewer->>Viewer: verify shares, reconstruct key in memory, decrypt and play
 ```
 
 Moderation uses the same quorum. Community flags are weighted by the
 reporter's trust, contribution and uptime (`src/moderation.rs`). Crossing the
 flag threshold produces a provisional **pause**; vanguards can then revoke,
 which stops lease issuance and lets them shred their shares
-(`Pause` / `Unpause` / `Revoke` in `src/vanguard.rs`).
+(`Pause` / `Unpause` / `Revoke` in `src/vanguard.rs`). A shredded share cannot
+come back by unpausing. Because a viewer needs `threshold` holders, enough
+holders pausing (n - threshold + 1) is enough to deny the key.
 
 Known limitations: the escrow is only as strong as the vanguard set, the
 vanguard set is currently configured rather than elected, and none of this has
 been independently reviewed.
+
+## Networking
+
+See [networking.md](networking.md) for the iroh relay / gossip evaluation.
+
+## Control plane and local API security
+
+There are two HTTP listeners (`src/gateway.rs`):
+
+- **Peer discovery** (`--bind:--http-port`, default 5101) serves only
+  `GET /status` (tickets, pins, vanguards; no reciprocity ledger or storage
+  accounting) and `POST /connect` (small body, bounded concurrency). Publishing,
+  importing, fetching, auditing and library access do not exist on it.
+- **Control plane** (`--http-listen`, default `127.0.0.1:7101`) carries the
+  JSON API, publishing and HLS playback. It refuses to bind a non-loopback
+  address unless `GRAFT_CONTROL_ALLOW_REMOTE=1`, and every request passes:
+  1. a `Host` allowlist (`127.0.0.1`, `localhost`, `[::1]`; extendable with
+     `GRAFT_CONTROL_EXTRA_HOSTS`) so a DNS-rebinding page is refused;
+  2. an `Origin` allowlist (the gateway's own origin and the desktop shell's
+     `tauri://localhost`; extendable with `GRAFT_CONTROL_EXTRA_ORIGINS`), applied
+     to every method, so cross-site pages cannot read or drive the API;
+  3. a bearer token read from `<data-dir>/control.token` (32 random bytes,
+     hex, mode 0600, created on first start). Requests without `Origin`
+     (curl, scripts) must send `Authorization: Bearer <token>`. Media players
+     and `<img>` cannot set headers, so `GET /graft/*`, `/blob/*` and `/watch/*`
+     also accept `?token=`; served playlists carry the token on their segment
+     URIs.
+
+The desktop app reads the token in-process and passes it to its player and
+thumbnails; its webview runs under a restrictive Content-Security-Policy.
 
 ## Distributed transcoding
 
@@ -214,5 +264,8 @@ required). See [client/README.md](../client/README.md).
   logs. Output goes under `runs/`.
 - `vendor/noq-udp` is a small patch so QUIC can bind under Shadow's UDP stack.
 
-Unit tests cover the trust primitives (Shamir, proof of work, ledger
-accounting, signatures) and transcode selection: `cargo test`.
+Unit tests cover the trust primitives (Feldman escrow, lease grants, proof of
+work, ledger accounting, signatures) and transcode selection: `cargo test`.
+`tests/lease_e2e.rs` runs real nodes over QUIC with real ffmpeg: publish with
+escrow to five holders, play through leases, and check that pausing or revoking
+at the holders takes the key away.

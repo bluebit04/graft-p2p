@@ -1,3 +1,7 @@
+# The desktop client (client/src-tauri) is intentionally NOT a workspace member: it keeps its own
+# Cargo.lock because the GTK/WebKit dependency tree (several unmaintained crates) would otherwise
+# fail `cargo deny` / `cargo audit` for the node, and a plain `cargo build` here must not require
+# GTK, WebKit or libVLC headers. CI compile-checks it in a separate job.
 [package]
 name = "graft"
 version = "0.1.0"
@@ -8,13 +12,22 @@ license = "GPL-3.0-or-later"
 [patch.crates-io]
 noq-udp = { path = "vendor/noq-udp" }
 
+[features]
+default = []
+# Simulation workload driver, adversarial roles (leech, corruptor, ...) and `sim_event`
+# log lines for the Shadow runs. Never enabled in release builds.
+sim = []
+
 [dependencies]
 anyhow = "1.0.104"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 axum = { version = "0.8.9", features = ["multipart"] }
 blake3 = "1.8.7"
 bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.8", features = ["derive"] }
+curve25519-dalek = { version = "5", features = ["group", "rand_core"] }
+hex = "0.4"
 iroh = "1.5.0"
 iroh-blobs = "0.105.0"
 iroh-tickets = "1.0.0"
@@ -29,3 +42,5 @@ tokio-util = "0.7.20"
 tower-http = { version = "0.7.1", features = ["limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Feldman verifiable secret sharing for per-video content keys (audited upstream).
+vsss-rs = { version = "6.0.1", features = ["std"] }

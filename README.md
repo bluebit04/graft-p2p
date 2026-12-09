@@ -14,8 +14,10 @@ server. (The binary and crate are named `graft`.)
 - **Storage:** content-addressed blobs with BLAKE3-verified streaming
   (`iroh-blobs`), quota-limited per node, with proof-of-storage audits.
 - **Privacy of stored content:** HLS segments are encrypted with
-  XChaCha20-Poly1305; the key is Shamir-split (default 3-of-5) across *vanguard*
-  nodes, which co-sign short-lived playback leases.
+  XChaCha20-Poly1305; the key is split with Feldman verifiable secret sharing
+  (default 3-of-5) across *vanguard* nodes, which hand each viewer their share
+  encrypted to that viewer under a short-lived signed lease. No key is stored
+  in any manifest.
 - **Transcoding:** ffmpeg HLS jobs that can be offloaded to peers; heavy jobs
   require a hardware encoder (NVENC or VAAPI).
 - **Desktop client:** a Tauri v2 app that runs a node in-process and plays video
@@ -41,8 +43,9 @@ All figures below are from my own local runs (Nov 2026). They are not produced
 by CI and have not been independently reproduced; the harness to re-run them is
 in [`sim/`](sim/).
 
-- **Unit tests:** `cargo test` (Shamir, proof of work, reciprocity ledger,
-  signatures, segment encryption, transcode selection).
+- **Unit and end-to-end tests:** `cargo test` (Feldman escrow, lease grants,
+  proof of work, reciprocity ledger, signatures, segment encryption, transcode
+  selection, and a real-node lease/moderation test in `tests/lease_e2e.rs`).
 - **Local swarm:** `scripts/run-swarm.sh` starts three real node processes and
   checks a blob transfer, a passing audit, a failing audit after on-disk
   corruption, and an HLS transcode with a node kill.
@@ -93,7 +96,8 @@ cd graft-p2p   # the cloned repository
 cargo build --release
 ./target/release/graft --help
 
-# Start a node (defaults: QUIC 4101/udp, control HTTP 5101, gateway 127.0.0.1:7101)
+# Start a node (defaults: QUIC 4101/udp, peer discovery HTTP 5101, token-protected
+# control plane on 127.0.0.1:7101; the token is in <data-dir>/control.token)
 ./target/release/graft --data-dir ./data --quota-mb 1024
 
 # Join an existing node using its EndpointTicket (shown by /status)
@@ -138,8 +142,13 @@ More detail is in [client/README.md](client/README.md).
 
 Requires [Shadow](https://shadow.github.io/) installed separately.
 
+The simulation workload, adversarial roles (`--leech`, `--corruptor`, `--sybil-leech`,
+`--bad-uploader`, `--brigader`, `--sim-driver`) and `sim_event` log lines exist only when the
+crate is built with the `sim` feature. A normal build has none of them, so a release binary cannot
+be told to misbehave.
+
 ```bash
-cargo build --release
+cargo build --release --features sim --target-dir target/sim
 python3 sim/generate_shadow.py --nodes 1000 --duration 300s   # writes sim/shadow.yaml
 shadow --data-directory runs/shadow.data sim/shadow.yaml
 python3 sim/parse_results.py                                  # summarize metrics

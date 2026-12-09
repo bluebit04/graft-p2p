@@ -37,6 +37,13 @@ json_get() {
   printf '%s' "${json}" | python3 -c "import json,sys; d=json.load(sys.stdin); print(${expr})"
 }
 
+# Control-plane calls: loopback listener (http port + 2000) with the node's bearer token.
+ctl() {
+  local idx="$1"
+  shift
+  curl -fsS -H "Authorization: Bearer $(cat "${CLUSTER}/node-${idx}/control.token")" "$@"
+}
+
 echo "==> building graft"
 cargo build
 
@@ -80,9 +87,11 @@ start_node() {
   "${BIN}" \
     --port "${port}" \
     --http-port "${http}" \
+    --http-listen "127.0.0.1:$((http + 2000))" \
     --data-dir "${datadir}" \
     --quota-mb 64 \
     --max-debt-bytes $((64 * 1024 * 1024)) \
+    --work-first false \
     "$@" \
     >"${LOG_DIR}/node-${idx}.log" 2>&1 &
   PIDS+=("$!")
@@ -130,7 +139,7 @@ echo "    node-3 id=${NODE3_ID}"
 echo "    active peer EndpointIds: ${NODE1_ID} ${NODE2_ID} ${NODE3_ID}"
 
 echo "==> importing test payload on node-1"
-IMPORT_JSON="$(curl -fsS -F "file=@${CLUSTER}/test-payload.bin" http://127.0.0.1:5101/import)"
+IMPORT_JSON="$(ctl 1 -F "file=@${CLUSTER}/test-payload.bin" http://127.0.0.1:7101/import)"
 HASH="$(json_get "${IMPORT_JSON}" 'd["hash"]')"
 SIZE="$(json_get "${IMPORT_JSON}" 'd["size"]')"
 echo "    imported hash=${HASH} size=${SIZE}"
@@ -142,7 +151,7 @@ fi
 
 echo "==> fetching hash on node-2 from node-1 over iroh-blobs"
 FETCH_BODY="$(python3 -c 'import json,sys; print(json.dumps({"hash":sys.argv[1],"peer":sys.argv[2]}))' "${HASH}" "${NODE1_TICKET}")"
-FETCH_JSON="$(curl -fsS -H 'Content-Type: application/json' -d "${FETCH_BODY}" http://127.0.0.1:5102/fetch)"
+FETCH_JSON="$(ctl 2 -H 'Content-Type: application/json' -d "${FETCH_BODY}" http://127.0.0.1:7102/fetch)"
 VERIFIED="$(json_get "${FETCH_JSON}" 'd["verified"]')"
 PINNED="$(json_get "${FETCH_JSON}" 'd["pinned"]')"
 FETCH_HASH="$(json_get "${FETCH_JSON}" 'd["hash"]')"
@@ -165,8 +174,8 @@ fi
 sleep 0.5
 
 echo "==> verifying Phase 2 ledger counters after transfer"
-NODE1_STATUS="$(curl -fsS http://127.0.0.1:5101/status)"
-NODE2_STATUS="$(curl -fsS http://127.0.0.1:5102/status)"
+NODE1_STATUS="$(ctl 1 http://127.0.0.1:7101/status)"
+NODE2_STATUS="$(ctl 2 http://127.0.0.1:7102/status)"
 N1_LEDGER="$(ledger_for_peer "${NODE1_STATUS}" "${NODE2_ID}")"
 N2_LEDGER="$(ledger_for_peer "${NODE2_STATUS}" "${NODE1_ID}")"
 echo "    node-1 ledger[node-2]=${N1_LEDGER}"
@@ -188,7 +197,7 @@ echo "==> Phase 1 swarm transfer OK"
 
 echo "==> auditing node-2 from node-1 (expect PASS)"
 AUDIT_BODY="$(python3 -c 'import json,sys; print(json.dumps({"hash":sys.argv[1],"peer":sys.argv[2]}))' "${HASH}" "${NODE2_TICKET}")"
-AUDIT1="$(curl -fsS -H 'Content-Type: application/json' -d "${AUDIT_BODY}" http://127.0.0.1:5101/audit)"
+AUDIT1="$(ctl 1 -H 'Content-Type: application/json' -d "${AUDIT_BODY}" http://127.0.0.1:7101/audit)"
 echo "    audit pass result: ${AUDIT1}"
 PASSED="$(json_get "${AUDIT1}" 'd["passed"]')"
 if [[ "${PASSED}" != "True" && "${PASSED}" != "true" ]]; then
@@ -213,7 +222,7 @@ print(f"    corrupted {p} ({size} bytes)")
 PY
 
 echo "==> re-auditing node-2 from node-1 (expect FAIL + throttle)"
-AUDIT2="$(curl -fsS -H 'Content-Type: application/json' -d "${AUDIT_BODY}" http://127.0.0.1:5101/audit)"
+AUDIT2="$(ctl 1 -H 'Content-Type: application/json' -d "${AUDIT_BODY}" http://127.0.0.1:7101/audit)"
 echo "    audit fail result: ${AUDIT2}"
 PASSED2="$(json_get "${AUDIT2}" 'd["passed"]')"
 THROTTLED="$(json_get "${AUDIT2}" 'd["throttled"]')"
@@ -231,7 +240,7 @@ if [[ "${FAILED}" -lt 1 ]]; then
   exit 1
 fi
 
-NODE1_STATUS="$(curl -fsS http://127.0.0.1:5101/status)"
+NODE1_STATUS="$(ctl 1 http://127.0.0.1:7101/status)"
 N1_LEDGER="$(ledger_for_peer "${NODE1_STATUS}" "${NODE2_ID}")"
 echo "    node-1 ledger after fail: ${N1_LEDGER}"
 python3 - <<PY
@@ -273,7 +282,7 @@ ffmpeg -y -hide_banner -loglevel error \
 ls -la "${CLUSTER}/test-video.mp4"
 
 echo "==> POST /upload to Node1 (expect remote worker = Node3; Node2 is throttled)"
-UPLOAD_JSON="$(curl -fsS -F "file=@${CLUSTER}/test-video.mp4" http://127.0.0.1:5101/upload)"
+UPLOAD_JSON="$(ctl 1 -F "file=@${CLUSTER}/test-video.mp4" http://127.0.0.1:7101/upload)"
 echo "    upload result: ${UPLOAD_JSON}"
 MANIFEST_HASH="$(json_get "${UPLOAD_JSON}" 'd["manifest_hash"]')"
 RAW_HASH="$(json_get "${UPLOAD_JSON}" 'd["raw_hash"]')"
@@ -327,41 +336,23 @@ else:
     raise SystemExit("timeout waiting for pins on all nodes")
 PY
 
-echo "==> deleting Node1 on-disk segment .data files (force remote fetch)"
-python3 - <<PY
-import json
-from pathlib import Path
-segs = json.loads('''${SEG_HASHES}''')
-data_dir = Path("${CLUSTER}/node-1/blobs/data")
-deleted = 0
-for h in segs:
-    p = data_dir / f"{h}.data"
-    if p.exists():
-        p.unlink()
-        deleted += 1
-        print(f"    deleted {p}")
-    else:
-        # try any matching file
-        matches = list(data_dir.glob(f"{h}*")) if data_dir.exists() else []
-        for m in matches:
-            m.unlink()
-            deleted += 1
-            print(f"    deleted {m}")
-if deleted == 0:
-    # list dir for debugging but still continue — get_bytes may fail another way
-    print("    warning: no .data files found to delete; listing blobs tree:")
-    blobs = Path("${CLUSTER}/node-1/blobs")
-    for p in blobs.rglob("*"):
-        if p.is_file():
-            print(f"      {p}")
-print(f"    deleted {deleted} segment file(s)")
-PY
+# Remote-only retrieval: node-4 joins with an empty store, so every segment must be
+# fetched from the nodes that pin them. (Deleting files under a live iroh-blobs store
+# poisons its entries and cannot be recovered in-process, so we do not do that.)
+echo "==> starting Node4 with an empty store (all segments must come from peers)"
+start_node 4 4104 5104 --peer "${NODE1_TICKET}"
+wait_http 5104 node-4
+NODE4_TICKET="$(json_get "$(curl -fsS http://127.0.0.1:5104/status)" 'd["ticket"]')"
+python3 -c 'import json,sys; print(json.dumps({"peer":sys.argv[1]}))' "${NODE2_TICKET}" >"${CLUSTER}/connect2.json"
+python3 -c 'import json,sys; print(json.dumps({"peer":sys.argv[1]}))' "${NODE3_TICKET}" >"${CLUSTER}/connect3.json"
+curl -fsS -H 'Content-Type: application/json' -d @"${CLUSTER}/connect2.json" http://127.0.0.1:5104/connect >/dev/null
+curl -fsS -H 'Content-Type: application/json' -d @"${CLUSTER}/connect3.json" http://127.0.0.1:5104/connect >/dev/null
 
 NODE2_PID="${PIDS[1]}"
-echo "==> curling segments via Node1; kill -9 Node2 (pid=${NODE2_PID}) after first segment"
+echo "==> curling segments via Node4; kill -9 Node2 (pid=${NODE2_PID}) after first segment"
 FIRST_SEG="$(json_get "${UPLOAD_JSON}" 'd["segments"][0]["hash"]')"
-echo "    GET http://127.0.0.1:5101/blob/${FIRST_SEG}"
-FIRST_BYTES="$(curl -fsS "http://127.0.0.1:5101/blob/${FIRST_SEG}" | wc -c)"
+echo "    GET http://127.0.0.1:7104/blob/${FIRST_SEG}"
+FIRST_BYTES="$(ctl 4 "http://127.0.0.1:7104/blob/${FIRST_SEG}" | wc -c)"
 if [[ "${FIRST_BYTES}" -lt 16 ]]; then
   echo "first segment too small (${FIRST_BYTES} bytes)" >&2
   exit 1
@@ -387,9 +378,10 @@ segs = json.loads('''${SEG_HASHES}''')
 for i, h in enumerate(segs):
     if i == 0:
         continue  # already fetched before kill
-    url = f"http://127.0.0.1:5101/blob/{h}"
+    url = f"http://127.0.0.1:7104/blob/{h}"
     print(f"    GET {url}")
-    with urllib.request.urlopen(url, timeout=30) as r:
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + open("${CLUSTER}/node-4/control.token").read().strip()})
+    with urllib.request.urlopen(req, timeout=30) as r:
         data = r.read()
     if len(data) < 16:
         raise SystemExit(f"segment {h} too small ({len(data)} bytes)")

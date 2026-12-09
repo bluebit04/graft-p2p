@@ -166,6 +166,7 @@ export const api = {
   pickFiles: () => invoke<string[]>("pick_files"),
   copyTicket: () => invoke<string>("copy_ticket"),
   gatewayBase: () => invoke<string>("gateway_base"),
+  gatewayToken: () => invoke<string>("gateway_token"),
   /** Restart the in-process node (IPC name kept for compatibility). */
   restartSidecar: () => invoke("restart_sidecar"),
   playerLoad: (url: string) => invoke("player_load", { url }),
