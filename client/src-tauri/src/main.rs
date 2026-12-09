@@ -4,10 +4,13 @@
 fn main() {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: single-threaded before webview / libmpv init.
+        // SAFETY: single-threaded before webview / libVLC init.
         unsafe {
-            // Prefer the session's native backend (Wayland or X11). libmpv uses
-            // wid embedding on X11/XWayland and the OpenGL render API on pure Wayland.
+            // libVLC 3 embed needs an X11 drawable (XWayland is fine).
+            // Native Wayland is not supported until there is a libVLC windowing path.
+            if std::env::var_os("GDK_BACKEND").is_none() {
+                std::env::set_var("GDK_BACKEND", "x11");
+            }
             // WebKitGTK + NVIDIA Wayland explicit-sync crash.
             if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
                 std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");

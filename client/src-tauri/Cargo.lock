@@ -2444,8 +2444,6 @@ dependencies = [
  "bytes",
  "dirs 6.0.0",
  "graft",
- "gtk",
- "libc",
  "parking_lot",
  "pkg-config",
  "raw-window-handle",

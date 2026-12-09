@@ -9,26 +9,30 @@ fn main() {
         .canonicalize()
         .unwrap_or_else(|_| manifest.join("../../.deps/usr/include"));
 
-    // Prefer extracted stubs under .deps/, then pkg-config, then system sonames.
-    if deps_lib.join("libmpv.so").exists() || std::path::Path::new("/usr/lib64/libmpv.so.2").exists()
-        || std::path::Path::new("/usr/lib64/libmpv.so.1").exists()
-        || std::path::Path::new("/usr/lib/libmpv.so").exists()
+    // Prefer extracted devel stubs + system sonames (no root for vlc-devel install).
+    if deps_lib.join("libvlc.so").exists()
+        || std::path::Path::new("/usr/lib64/libvlc.so.5").exists()
+        || std::path::Path::new("/usr/lib64/libvlc.so").exists()
+        || std::path::Path::new("/usr/lib/libvlc.so").exists()
     {
         if deps_lib.exists() {
             println!("cargo:rustc-link-search=native={}", deps_lib.display());
         }
         println!("cargo:rustc-link-search=native=/usr/lib64");
-        println!("cargo:rustc-link-lib=dylib=mpv");
-        if deps_inc.join("mpv/client.h").exists() {
+        println!("cargo:rustc-link-lib=dylib=vlc");
+        println!("cargo:rustc-link-lib=dylib=vlccore");
+        if deps_inc.join("vlc/libvlc.h").exists() {
             println!("cargo:include={}", deps_inc.display());
         }
-    } else if let Ok(lib) = pkg_config::Config::new().atleast_version("0.34").probe("mpv") {
+    } else if let Ok(lib) = pkg_config::Config::new().atleast_version("3.0").probe("libvlc") {
         for p in &lib.include_paths {
             println!("cargo:include={}", p.display());
         }
     } else {
         panic!(
-            "libmpv not found. Install runtime + headers              (`sudo dnf install mpv mpv-libs-devel` or `sudo apt install libmpv-dev`)              or extract under .deps/"
+            "libvlc not found. Install runtime + headers \
+             (`sudo dnf install vlc vlc-devel` or `sudo apt install libvlc-dev`) \
+             or extract under .deps/"
         );
     }
 

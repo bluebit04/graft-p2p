@@ -248,9 +248,10 @@ directory.
 ## Desktop client
 
 `client/` is a Tauri v2 app. It runs a full node in-process, serves HLS and
-thumbnails to its own player over loopback, and embeds **libmpv** for
-playback (X11 `wid` or Wayland OpenGL via `gtk::GLArea`). See
-[client/README.md](../client/README.md).
+thumbnails to its own player over loopback, and embeds **libVLC** into an X11
+drawable (`libvlc_media_player_set_xwindow`). The process sets
+`GDK_BACKEND=x11` when unset, so playback needs X11 or XWayland. Native Wayland
+is not supported yet. See [client/README.md](../client/README.md).
 
 ## Simulation and test harness
 
