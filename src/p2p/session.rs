@@ -278,10 +278,13 @@ impl Node {
 
         for addr in peer_addrs_vec {
             // CLI --peer is also the bootstrap/Vanguard seed when HTTP bootstrap is loopback-only.
+            // A dead ticket must not hold startup; the desktop window is waiting on this.
             node.remember_vanguard(addr.clone());
             node.remember_peer(addr.clone());
-            if let Err(err) = node.connect_peer(addr).await {
-                warn!("initial peer connect failed: {err:#}");
+            match tokio::time::timeout(std::time::Duration::from_secs(2), node.connect_peer(addr)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!("initial peer connect failed: {err:#}"),
+                Err(_) => warn!("initial peer connect timed out"),
             }
         }
 

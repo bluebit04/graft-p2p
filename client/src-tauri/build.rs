@@ -1,45 +1,45 @@
-fn main() {
-    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let deps_lib = manifest
-        .join("../../.deps/usr/lib64")
-        .canonicalize()
-        .unwrap_or_else(|_| manifest.join("../../.deps/usr/lib64"));
-    let deps_inc = manifest
-        .join("../../.deps/usr/include")
-        .canonicalize()
-        .unwrap_or_else(|_| manifest.join("../../.deps/usr/include"));
+use std::path::PathBuf;
+use std::process::Command;
 
-    // Prefer a devel symlink (`libvlc.so`), then pkg-config, then the runtime soname.
-    // The FFI does not include C headers, so a runtime install is enough to link.
-    let unversioned = deps_lib.join("libvlc.so").exists()
-        || std::path::Path::new("/usr/lib64/libvlc.so").exists()
-        || std::path::Path::new("/usr/lib/libvlc.so").exists();
-    if unversioned {
-        if deps_lib.join("libvlc.so").exists() {
-            println!("cargo:rustc-link-search=native={}", deps_lib.display());
-        }
-        println!("cargo:rustc-link-search=native=/usr/lib64");
-        println!("cargo:rustc-link-lib=dylib=vlc");
-        println!("cargo:rustc-link-lib=dylib=vlccore");
-        if deps_inc.join("vlc/libvlc.h").exists() {
-            println!("cargo:include={}", deps_inc.display());
-        }
-    } else if let Ok(lib) = pkg_config::Config::new().atleast_version("3.0").probe("libvlc") {
-        for p in &lib.include_paths {
-            println!("cargo:include={}", p.display());
-        }
-    } else if std::path::Path::new("/usr/lib64/libvlc.so.5").exists() {
-        println!("cargo:rustc-link-search=native=/usr/lib64");
-        println!("cargo:rustc-link-arg=-l:libvlc.so.5");
-        println!("cargo:rustc-link-arg=-l:libvlccore.so.9");
-    } else {
+fn main() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("client/src-tauri sits two levels under the repo root");
+    let libdir = repo.join(".deps/usr/lib64");
+    let libvlc = libdir.join("libvlc.so");
+    if !libvlc.exists() {
         panic!(
-            "libvlc not found. Install runtime + headers \
-             (`sudo dnf install vlc vlc-devel` or `sudo apt install libvlc-dev`) \
-             or extract under .deps/"
+            "missing {} — run scripts/build-libvlc.sh",
+            libvlc.display()
         );
     }
 
+    let nm = Command::new("nm")
+        .args(["-D", libvlc.to_str().unwrap_or("")])
+        .output()
+        .expect("nm -D on libvlc.so");
+    let symbols = String::from_utf8_lossy(&nm.stdout);
+    if !symbols.contains("libvlc_video_set_output_callbacks") {
+        panic!(
+            "{} does not export libvlc_video_set_output_callbacks",
+            libvlc.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", libdir.display());
+    println!("cargo:rustc-link-lib=dylib=vlc");
+    println!("cargo:rustc-link-lib=dylib=vlccore");
+    // client/src-tauri/target/debug and the repo target/debug both have to find .deps.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../../../../.deps/usr/lib64");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../../.deps/usr/lib64");
+
+    let inc = repo.join(".deps/usr/include");
+    if inc.join("vlc/libvlc.h").exists() {
+        println!("cargo:include={}", inc.display());
+    }
+
     println!("cargo:rerun-if-changed=build.rs");
-    tauri_build::build();
+    println!("cargo:rerun-if-changed={}", libvlc.display());
 }

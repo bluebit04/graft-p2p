@@ -1,23 +1,45 @@
-# Graft desktop (Tauri v2)
+# Graft desktop
 
-Native desktop client for Graft. Runs an **in-process** Graft node (quota, mesh, publish) with embedded **libVLC** playback. Loopback HTTP is used only for HLS/thumbs for the player — not as a remote “gateway” UI.
+Native GTK 3 client. The process runs a Graft node and draws libVLC 4 video
+into the Watch section. Feed, Library, Studio, Node, and Settings are the rest
+of the window. Nothing is loaded from a local web server.
 
-## Requirements (Linux)
+Playback follows the display GTK already opened. The app does not set
+`GDK_BACKEND`. Audio, subtitles, speed, and hardware decode stay in libVLC.
+The picture is an OpenGL texture in a `GtkGLArea`.
 
-- Rust toolchain + Tauri 2 GTK deps:
-  `sudo dnf install webkit2gtk4.1-devel libsoup3-devel javascriptcoregtk4.1-devel openssl-devel gcc`
-- `vlc` runtime + `vlc-devel` for building (`sudo dnf install vlc vlc-devel`)
-- Embedded playback uses **libVLC** (decode, audio, subtitles). Frames are drawn in a GTK widget on the session backend, Wayland or X11. The app does not set `GDK_BACKEND`.
+## Build
+
+libVLC 4 is not the system VLC 3 package. Build the pinned copy, then the client:
 
 ```bash
-cd client
-npm run tauri dev
+# Fedora example
+sudo dnf install gtk3-devel openssl-devel gcc meson ninja-build patchelf nasm git
+
+scripts/build-libvlc.sh
+cargo build --manifest-path client/src-tauri/Cargo.toml
+./target/debug/graft-desktop
 ```
 
-`src-tauri` sets `__NV_DISABLE_EXPLICIT_SYNC=1` and `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux. It does not force `GDK_BACKEND`. Optional: `GRAFT_AUTO_WATCH=<content_id>` loads that item’s HLS into the video widget on startup.
+`scripts/build-libvlc.sh` pins VLC commit
+`112cf6260aecf04b15ca3b5f0b622e4518693d26` and, when the system has no FFmpeg
+development libraries, builds FFmpeg n7.1.1 into the same `.deps` prefix.
 
-App data lives under `~/.local/share/graft-desktop/` (settings + node data dir).
+The binary looks for that prefix via its run path. Leave `.deps/` beside the
+repo when you run a dev build.
 
-Headless servers still use the `graft` CLI + [`deploy/graft.service`](../deploy/graft.service).
+On Linux the process sets `__NV_DISABLE_EXPLICIT_SYNC=1` when it is unset, so
+NVIDIA's explicit sync does not stall the GTK GL area. It does not set
+`GDK_BACKEND`, `WAYLAND_DISPLAY`, or `DISPLAY`.
+
+App data lives under `~/.local/share/graft-desktop/` (settings and the node
+data directory).
+
+`GRAFT_SELF_TEST=1` walks the six sections, plays `sim/fixtures/test.mp4` in
+Watch, pauses, seeks, changes volume, and quits. A normal launch stays on Feed
+and does not play that clip.
+
+Headless servers still use the `graft` CLI and
+[`deploy/graft.service`](../deploy/graft.service).
 
 License: GPL-3.0-or-later (libVLC linkage).

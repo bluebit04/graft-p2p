@@ -53,7 +53,7 @@ flowchart LR
 ```
 
 The same library crate (`src/lib.rs`) is linked by the CLI binary
-(`src/main.rs`) and by the Tauri desktop app (`client/src-tauri`). Headless
+(`src/main.rs`) and by the GTK desktop client (`client/src-tauri`). Headless
 servers run the CLI under systemd (`deploy/`); desktop users run an in-process
 node inside the app.
 
@@ -81,7 +81,7 @@ node inside the app.
 | `src/relay.rs` | Application-layer circuit relay (`/graft/relay/1`) for CGNAT-to-CGNAT paths. |
 | `src/gateway.rs` | Two Axum listeners: a minimal peer-facing discovery server and the token-protected loopback control plane (JSON API, HLS decryption and serving). |
 | `src/sim_driver.rs` | In-process autonomous workload used by the Shadow simulations. |
-| `client/` | Tauri v2 desktop app (TypeScript UI, Rust shell, embedded libVLC). |
+| `client/` | GTK 3 desktop app. libVLC 4 draws into the Watch section; Feed, Library, Studio, Node, and Settings talk to the in-process node. |
 | `sim/` | Shadow topology generator, result parser, fixtures. |
 | `deploy/` | systemd unit, installer and env template for real hosts. |
 | `web/` | Static browser player page and vendored `hls.js`. |
@@ -215,8 +215,9 @@ There are two HTTP listeners (`src/gateway.rs`):
      also accept `?token=`; served playlists carry the token on their segment
      URIs.
 
-The desktop app reads the token in-process and passes it to its player and
-thumbnails; its webview runs under a restrictive Content-Security-Policy.
+The desktop app reads the token in-process. libVLC opens the loopback playlist
+URL with `?token=`, and thumbnails are image bytes drawn in GTK. The client
+has no web view.
 
 ## Distributed transcoding
 

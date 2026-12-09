@@ -117,23 +117,20 @@ installs a systemd unit; copy and edit
 
 ### Desktop client
 
-The client is Linux-only for now. Playback is libVLC drawn into a GTK widget, so
-it follows the session backend (Wayland or X11). The app does not set
-`GDK_BACKEND`.
+The client is a native GTK 3 application. Playback is libVLC 4, built into
+`.deps/` and drawn with OpenGL into the Watch section, so it follows the
+session that is already open (Wayland, X11, or whatever GTK chose). The app
+does not set `GDK_BACKEND`. The window is Feed, Watch, Library, Studio, Node,
+and Settings. It is not a video player with a page behind it, and it does not
+load a site from localhost.
 
 ```bash
-# Fedora example; adjust for your distribution
-sudo dnf install webkit2gtk4.1-devel libsoup3-devel javascriptcoregtk4.1-devel \
-  openssl-devel gcc vlc vlc-devel
+# Fedora example. Debian uses the same tool names via apt.
+sudo dnf install gtk3-devel openssl-devel gcc meson ninja-build patchelf nasm git
 
-# Tauri bundles the node as a sidecar; build it and place it where Tauri expects it
-cargo build --release
-mkdir -p client/src-tauri/binaries
-cp target/release/graft client/src-tauri/binaries/graft-x86_64-unknown-linux-gnu
-
-cd client
-npm install
-npm run tauri dev
+scripts/build-libvlc.sh
+cargo build --manifest-path client/src-tauri/Cargo.toml
+./target/debug/graft-desktop
 ```
 
 More detail is in [client/README.md](client/README.md).

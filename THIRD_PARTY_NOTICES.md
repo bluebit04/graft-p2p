@@ -2,9 +2,9 @@
 
 Graft itself is licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). This
 file lists third-party code that is copied into this repository and the
-external software Graft depends on at runtime. Ordinary Cargo and npm
-dependencies are not copied here; they are fetched at build time under their own
-licenses (see below).
+external software Graft depends on at runtime. Ordinary Cargo dependencies
+are not copied here; they are fetched at build time under their own licenses
+(see below).
 
 ## Code vendored in this repository
 
@@ -28,14 +28,17 @@ licenses (see below).
 
 ## Runtime dependencies (not distributed here)
 
-- **libVLC / VLC** (LGPL-2.1+ libraries, GPL-2.0+ application): the desktop
-  client links against libVLC for playback. Frames are presented in a GTK
-  widget on Wayland or X11. This linkage is why the client is distributed
-  under GPL-3.0-or-later.
+- **libVLC 4 / VLC** (LGPL-2.1+ libraries, GPL-2.0+ application): the desktop
+  client links a pinned libVLC 4 built by `scripts/build-libvlc.sh` (commit
+  `112cf6260aecf04b15ca3b5f0b622e4518693d26`). Video is drawn as an OpenGL
+  texture in a GTK 3 `GtkGLArea` on the display the session already opened.
+  This linkage is why the client is distributed under GPL-3.0-or-later.
 - **FFmpeg**: the node invokes the system `ffmpeg` and `ffprobe` binaries for
-  HLS segmentation and transcoding. FFmpeg's license depends on how your
-  distribution builds it (LGPL-2.1+ or GPL-2+). It is not bundled.
-- **Tauri**, **iroh**, **iroh-blobs**, **tokio**, **axum**, **rusqlite**
+  HLS segmentation and transcoding. The desktop build also compiles FFmpeg
+  n7.1.1 into `.deps/` when the host has no FFmpeg development libraries, so
+  libVLC can decode. FFmpeg's license depends on how it is built (LGPL-2.1+
+  or GPL-2+). The `.deps` copy is a build artifact and is not committed.
+- **GTK 3**, **iroh**, **iroh-blobs**, **tokio**, **axum**, **rusqlite**
   (bundled SQLite, public domain), **chacha20poly1305**, **blake3** and other
   crates: see their respective licenses via Cargo.
 
@@ -45,7 +48,6 @@ To generate a full dependency license report:
 cargo install cargo-license
 cargo license                                  # node
 (cd client/src-tauri && cargo license)         # desktop client
-(cd client && npx license-checker --summary)   # frontend
 ```
 
 ## Test fixtures
