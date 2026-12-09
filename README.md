@@ -20,8 +20,8 @@ server. (The binary and crate are named `graft`.)
   in any manifest.
 - **Transcoding:** ffmpeg HLS jobs that can be offloaded to peers; heavy jobs
   require a hardware encoder (NVENC or VAAPI).
-- **Desktop client:** a Tauri v2 app that runs a node in-process and plays video
-  with embedded libVLC.
+- **Desktop client:** a native GTK 3 app that runs a node in-process and plays
+  video with libVLC 4 (OpenGL into a `GtkGLArea`).
 
 > **Warning: experimental, unaudited cryptography.** This is a proof of concept.
 > The encryption, key-escrow, proof-of-work, proof-of-storage and signature code
@@ -60,6 +60,10 @@ in [`sim/`](sim/).
   - leeches 17.0% and sybils 14.4% playback success (they are being refused,
     which is the intent)
   - self-heal pulls: 98.1% success
+
+Later commits added pinned-blob audit filtering and audit containment. In a
+smaller sim that cut onboarding failures from 440 to 5 and false audit
+accusations to zero. The 1000-node topology has not been re-run.
 
 ### Known gaps
 
@@ -133,7 +137,8 @@ cargo build --manifest-path client/src-tauri/Cargo.toml
 ./target/debug/graft-desktop
 ```
 
-More detail is in [client/README.md](client/README.md).
+More detail is in [client/README.md](client/README.md). `web/` is a parked
+static page: the node does not serve it, and it is not the desktop UI.
 
 ### Simulations
 
