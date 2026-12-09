@@ -12,7 +12,11 @@ use anyhow::{Context, Result};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
-use crate::{escrow::EscrowShare, manifest::KeyCapsule};
+use crate::{
+    escrow::EscrowShare,
+    manifest::KeyCapsule,
+    vanguard_registry::SignedRegistry,
+};
 
 pub use crate::escrow::{DEFAULT_THRESHOLD, DEFAULT_VANGUARD_N};
 
@@ -78,6 +82,10 @@ pub struct VanguardState {
     ciphertext_hashes: HashMap<String, Vec<[u8; 32]>>,
     /// video_id → creator pubkey
     creators: HashMap<String, [u8; 32]>,
+    /// Latest accepted signed membership registry (if any).
+    pub registry: Option<SignedRegistry>,
+    /// Epoch of the last share-refresh we performed.
+    pub last_refresh_epoch: u64,
 }
 
 impl VanguardState {
@@ -91,6 +99,43 @@ impl VanguardState {
 
     pub fn set_vanguard_ids(&mut self, ids: Vec<[u8; 32]>) {
         self.vanguard_ids = ids;
+    }
+
+    /// Accept a registry signed by the prior set (or genesis). Updates
+    /// `vanguard_ids` and returns true when the epoch is new (caller should
+    /// refresh shares).
+    pub fn apply_registry(&mut self, reg: SignedRegistry) -> Result<bool> {
+        match &self.registry {
+            None => {
+                reg.verify_genesis()?;
+            }
+            Some(prev) => {
+                if reg.epoch.epoch <= prev.epoch.epoch {
+                    return Ok(false);
+                }
+                reg.verify_against_prior(&prev.epoch.members, prev.epoch.threshold)?;
+            }
+        }
+        self.vanguard_ids = reg.epoch.members.clone();
+        self.threshold = reg.epoch.threshold;
+        let advanced = self
+            .registry
+            .as_ref()
+            .map(|p| reg.epoch.epoch > p.epoch.epoch)
+            .unwrap_or(true);
+        self.registry = Some(reg);
+        Ok(advanced)
+    }
+
+    pub fn needs_share_refresh(&self) -> bool {
+        match &self.registry {
+            Some(r) => r.epoch.epoch > self.last_refresh_epoch,
+            None => false,
+        }
+    }
+
+    pub fn mark_refreshed(&mut self, epoch: u64) {
+        self.last_refresh_epoch = epoch;
     }
 
     pub fn register_video(
