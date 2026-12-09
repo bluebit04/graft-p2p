@@ -187,6 +187,10 @@ Known limitations: the escrow is only as strong as the vanguard set, the
 vanguard set is currently configured rather than elected, and none of this has
 been independently reviewed.
 
+## Networking
+
+See [networking.md](networking.md) for the iroh relay / gossip evaluation.
+
 ## Control plane and local API security
 
 There are two HTTP listeners (`src/gateway.rs`):

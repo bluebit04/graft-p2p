@@ -44,9 +44,15 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1", global = true)]
     advertise: IpAddr,
 
-    /// Disable iroh public relays and portmapper (keeps traffic on the private mesh).
+    /// Disable iroh relays and portmapper (required for Shadow / private mesh).
+    /// Production deploys should leave this off so iroh can hole-punch via relays.
     #[arg(long, default_value_t = false, global = true)]
     no_relay: bool,
+
+    /// Self-hosted iroh-relay URL (https://host:443). When set, used instead of the
+    /// public n0 relay fleet. Ignored when --no-relay is set.
+    #[arg(long, global = true)]
+    iroh_relay_url: Option<String>,
 
     /// Persistent data directory (secret key, blobs, sqlite).
     #[arg(long, default_value = "./data", global = true)]
@@ -211,6 +217,7 @@ fn build_config(cli: &Cli) -> NodeConfig {
         bind: cli.bind,
         advertise: cli.advertise,
         no_relay: cli.no_relay,
+        iroh_relay_url: cli.iroh_relay_url.clone(),
         data_dir: cli.data_dir.clone(),
         quota_mb: cli.quota_mb,
         max_debt_bytes: cli.max_debt_bytes,

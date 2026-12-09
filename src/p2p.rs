@@ -17,7 +17,8 @@ use crate::sync::MutexExt;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{PortmapperConfig, presets},
     protocol::Router,
@@ -118,6 +119,8 @@ pub struct NodeConfig {
     pub advertise: IpAddr,
     /// Keep traffic on direct dials only (no public relays / portmapper).
     pub no_relay: bool,
+    /// Optional self-hosted iroh relay base URL (e.g. https://relay.example:443).
+    pub iroh_relay_url: Option<String>,
     pub data_dir: PathBuf,
     pub quota_mb: u64,
     pub max_debt_bytes: u64,
@@ -474,11 +477,37 @@ impl Node {
         let memory_lookup = MemoryLookup::from_endpoint_info(peer_addrs_vec.clone());
 
         let bind_addr = SocketAddr::new(config.bind, config.port);
-        let _ = config.no_relay;
+        let (iroh_relay_mode, portmapper) = if config.no_relay {
+            // Shadow and private-mesh runs: no n0 relays, no portmapper.
+            (RelayMode::Disabled, PortmapperConfig::Disabled)
+        } else if let Some(url) = config.iroh_relay_url.as_deref() {
+            let relay_url: RelayUrl = url
+                .parse()
+                .map_err(|e| anyhow::anyhow!("bad --iroh-relay-url {url}: {e}"))?;
+            (
+                RelayMode::Custom(RelayMap::from(relay_url)),
+                PortmapperConfig::default(),
+            )
+        } else {
+            // Production default: n0 relay fleet + portmapper for NAT traversal.
+            (RelayMode::Default, PortmapperConfig::default())
+        };
+        info!(
+            "iroh transport: relay={} portmapper={} custom_url={:?}",
+            if config.no_relay {
+                "disabled"
+            } else if config.iroh_relay_url.is_some() {
+                "custom"
+            } else {
+                "default"
+            },
+            if config.no_relay { "off" } else { "on" },
+            config.iroh_relay_url,
+        );
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
-            .relay_mode(RelayMode::Disabled)
-            .portmapper_config(PortmapperConfig::Disabled)
+            .relay_mode(iroh_relay_mode)
+            .portmapper_config(portmapper)
             .clear_ip_transports()
             .bind_addr(bind_addr)?
             .address_lookup(memory_lookup.clone())
