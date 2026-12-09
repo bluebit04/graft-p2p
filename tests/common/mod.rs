@@ -37,6 +37,7 @@ pub fn config(dir: PathBuf, vanguard: bool) -> NodeConfig {
         bind: loopback,
         advertise: loopback,
         no_relay: true,
+        iroh_relay_url: None,
         data_dir: dir,
         quota_mb: 256,
         max_debt_bytes: 64 * 1024 * 1024,
