@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::ui::theme;
+
 pub struct StudioView {
     pub root: gtk::Box,
     path_label: gtk::Label,
@@ -30,6 +32,8 @@ impl StudioView {
         description.set_wrap_mode(gtk::WrapMode::Word);
         let desc_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         desc_scroll.set_size_request(-1, 96);
+        desc_scroll.set_shadow_type(gtk::ShadowType::None);
+        desc_scroll.style_context().add_class("field");
         desc_scroll.add(&description);
         let tags = gtk::Entry::new();
         tags.set_placeholder_text(Some("Tags, comma separated"));
@@ -63,18 +67,23 @@ impl StudioView {
                 .unwrap_or_default();
             on_publish(path, title, body, tags);
         });
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root.set_margin(16);
-        root.pack_start(&pick, false, false, 0);
-        root.pack_start(&path_label, false, false, 0);
-        root.pack_start(&gtk::Label::new(Some("Title")), false, false, 0);
-        root.pack_start(&title, false, false, 0);
-        root.pack_start(&gtk::Label::new(Some("Description")), false, false, 0);
-        root.pack_start(&desc_scroll, false, false, 0);
-        root.pack_start(&gtk::Label::new(Some("Tags")), false, false, 0);
-        root.pack_start(&tags, false, false, 0);
-        root.pack_start(&publish, false, false, 0);
-        root.pack_start(&result, false, false, 0);
+        let file = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        file.pack_start(&pick, false, false, 0);
+        file.pack_start(&path_label, false, false, 0);
+        let grid = theme::form_grid();
+        theme::form_pair(&grid, 0, "File", &file.upcast(), true);
+        theme::form_pair(&grid, 1, "Title", &title.clone().upcast(), false);
+        theme::form_pair(&grid, 2, "Description", &desc_scroll.upcast(), true);
+        theme::form_pair(&grid, 3, "Tags", &tags.clone().upcast(), false);
+        theme::form_pair(&grid, 4, "", &publish.clone().upcast(), false);
+        let publish_group = theme::group("Publish");
+        publish_group.pack_start(&grid, false, false, 0);
+        publish_group.pack_start(&result, false, false, 0);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        root.set_margin(32);
+        theme::cap_form(&root);
+        root.pack_start(&theme::page("Studio"), false, false, 0);
+        root.pack_start(&publish_group, false, false, 0);
         Self {
             root,
             path_label,

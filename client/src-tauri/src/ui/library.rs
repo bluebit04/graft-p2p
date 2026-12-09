@@ -6,7 +6,8 @@ use std::rc::Rc;
 use graft::p2p::{LibraryItem, LibrarySnapshot};
 use gtk::prelude::*;
 
-use crate::ui::format::{fmt_bytes, short_id};
+use crate::ui::format::fmt_bytes;
+use crate::ui::theme;
 
 pub struct LibraryView {
     pub root: gtk::ScrolledWindow,
@@ -25,18 +26,26 @@ impl LibraryView {
         bar.set_max_value(1.0);
         let quota = gtk::Label::new(Some("Storage"));
         quota.set_xalign(0.0);
+        quota.style_context().add_class("quiet");
         let pinned = gtk::ListBox::new();
         let cached = gtk::ListBox::new();
-        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        box_.set_margin(16);
-        box_.pack_start(&heading("Storage quota"), false, false, 0);
-        box_.pack_start(&bar, false, false, 0);
-        box_.pack_start(&quota, false, false, 0);
-        box_.pack_start(&heading("Pinned"), false, false, 0);
-        box_.pack_start(&pinned, false, false, 0);
-        box_.pack_start(&heading("Cached"), false, false, 0);
-        box_.pack_start(&cached, false, false, 0);
+        pinned.set_selection_mode(gtk::SelectionMode::None);
+        cached.set_selection_mode(gtk::SelectionMode::None);
+        let quota_group = theme::group("Storage quota");
+        quota_group.pack_start(&bar, false, false, 0);
+        quota_group.pack_start(&quota, false, false, 0);
+        let pinned_group = theme::group("Pinned");
+        pinned_group.pack_start(&pinned, false, false, 0);
+        let cached_group = theme::group("Cached");
+        cached_group.pack_start(&cached, false, false, 0);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        box_.set_margin(32);
+        box_.pack_start(&theme::page("Library"), false, false, 0);
+        box_.pack_start(&quota_group, false, false, 0);
+        box_.pack_start(&pinned_group, false, false, 0);
+        box_.pack_start(&cached_group, false, false, 0);
         let root = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        root.set_shadow_type(gtk::ShadowType::None);
         root.add(&box_);
         Self {
             root,
@@ -75,12 +84,6 @@ impl LibraryView {
     }
 }
 
-fn heading(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.set_xalign(0.0);
-    label
-}
-
 fn fill_list<'a>(
     list: &gtk::ListBox,
     items: impl Iterator<Item = &'a LibraryItem>,
@@ -98,7 +101,10 @@ fn fill_list<'a>(
         list.add(&row(item, on_open, on_pin));
     }
     if !any {
-        list.add(&gtk::Label::new(Some("None")));
+        let empty = gtk::Label::new(Some("None"));
+        empty.set_xalign(0.0);
+        empty.style_context().add_class("quiet");
+        list.add(&empty);
     }
 }
 
@@ -108,13 +114,12 @@ fn row(
     on_pin: &Rc<RefCell<Option<Box<dyn Fn(String, bool)>>>>,
 ) -> gtk::Box {
     let title = if item.title.is_empty() { item.id.as_str() } else { item.title.as_str() };
-    let label = gtk::Label::new(Some(&format!(
-        "{title}   {}   {}",
-        short_id(&item.manifest_hash, 8),
-        fmt_bytes(item.size_bytes)
-    )));
+    let label = gtk::Label::new(Some(title));
     label.set_xalign(0.0);
     label.set_hexpand(true);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let size = gtk::Label::new(Some(&fmt_bytes(item.size_bytes)));
+    size.style_context().add_class("quiet");
     let pin = gtk::Button::with_label(if item.storage_pinned { "Unpin" } else { "Pin" });
     let open = gtk::Button::with_label("Open");
     let id = item.id.clone();
@@ -133,8 +138,11 @@ fn row(
         }
     });
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.set_margin(6);
+    row.set_size_request(-1, 32);
+    row.set_margin_start(0);
+    row.set_margin_end(0);
     row.pack_start(&label, true, true, 0);
+    row.pack_start(&size, false, false, 0);
     row.pack_start(&pin, false, false, 0);
     row.pack_start(&open, false, false, 0);
     row

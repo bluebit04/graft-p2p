@@ -24,6 +24,7 @@ use crate::ui::library::LibraryView;
 use crate::ui::node::NodeView;
 use crate::ui::settings::SettingsView;
 use crate::ui::studio::StudioView;
+use crate::ui::theme;
 use crate::ui::watch::WatchView;
 
 const SECTIONS: &[(&str, &str)] = &[
@@ -42,6 +43,7 @@ struct Shell {
     sidebar: gtk::Box,
     peers_label: gtk::Label,
     ratio_label: gtk::Label,
+    status_label: gtk::Label,
     player: Arc<VlcPlayer>,
     node: Arc<NodeHandle>,
     settings: RefCell<DesktopSettings>,
@@ -54,7 +56,7 @@ struct Shell {
     node_view: NodeView,
     settings_view: SettingsView,
     section: RefCell<String>,
-    radios: Vec<(String, gtk::RadioButton)>,
+    nav: gtk::ListBox,
     last_status: RefCell<Option<NodeApiStatus>>,
     last_feed: RefCell<Vec<FeedItem>>,
     last_item: RefCell<Option<ItemDetail>>,
@@ -73,53 +75,77 @@ pub fn open(
     settings: DesktopSettings,
 ) {
     let slot: Rc<RefCell<Option<Rc<RefCell<Shell>>>>> = Rc::new(RefCell::new(None));
+    theme::install();
     let window = gtk::ApplicationWindow::new(app);
     window.set_title("Graft");
     window.set_default_size(1440, 900);
     window.set_size_request(1024, 640);
+    window.style_context().add_class("graft");
 
     let header = gtk::HeaderBar::new();
     header.set_show_close_button(true);
-    header.set_title(Some("Feed"));
+    header.set_title(None);
+    let status_label = gtk::Label::new(None);
+    status_label.set_xalign(0.0);
+    status_label.set_halign(gtk::Align::Start);
+    status_label.style_context().add_class("quiet");
+    header.pack_start(&status_label);
     window.set_titlebar(Some(&header));
 
-    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    sidebar.set_margin(8);
-    sidebar.set_size_request(160, -1);
-    let mut radios = Vec::new();
-    let mut first: Option<gtk::RadioButton> = None;
-    for (id, title) in SECTIONS {
-        let button = gtk::RadioButton::builder()
-            .label(*title)
-            .draw_indicator(false)
-            .build();
-        if let Some(group) = first.as_ref() {
-            button.join_group(Some(group));
-        } else {
-            first = Some(button.clone());
-        }
-        button.set_halign(gtk::Align::Fill);
-        let name = (*id).to_string();
-        let slot_btn = Rc::clone(&slot);
-        button.connect_toggled(move |button| {
-            if !button.is_active() {
-                return;
-            }
-            let Some(shell) = slot_btn.borrow().clone() else {
-                return;
-            };
-            if shell.borrow().section.borrow().as_str() == name {
-                return;
-            }
-            shell.borrow().show_section(&name);
-        });
-        sidebar.pack_start(&button, false, false, 0);
-        radios.push(((*id).to_string(), button));
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    sidebar.style_context().add_class("sidebar");
+    sidebar.set_size_request(188, -1);
+    let wordmark = gtk::Label::new(Some("Graft"));
+    wordmark.set_xalign(0.0);
+    wordmark.style_context().add_class("display");
+    wordmark.style_context().add_class("wordmark");
+    sidebar.pack_start(&wordmark, false, false, 0);
+    let nav = gtk::ListBox::new();
+    nav.set_selection_mode(gtk::SelectionMode::Single);
+    nav.style_context().add_class("nav");
+    for (_, title) in SECTIONS {
+        let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        mark.set_size_request(3, -1);
+        mark.style_context().add_class("mark");
+        let label = gtk::Label::new(Some(title));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row_box.set_margin_top(6);
+        row_box.set_margin_bottom(6);
+        row_box.set_margin_end(8);
+        row_box.pack_start(&mark, false, false, 0);
+        row_box.pack_start(&label, true, true, 0);
+        let row = gtk::ListBoxRow::new();
+        row.add(&row_box);
+        row.set_size_request(-1, 28);
+        nav.add(&row);
     }
+    let slot_nav = Rc::clone(&slot);
+    nav.connect_row_selected(move |_, row| {
+        let Some(row) = row else {
+            return;
+        };
+        let idx = row.index();
+        if idx < 0 || idx as usize >= SECTIONS.len() {
+            return;
+        }
+        let name = SECTIONS[idx as usize].0;
+        let Some(shell) = slot_nav.borrow().clone() else {
+            return;
+        };
+        if shell.borrow().section.borrow().as_str() == name {
+            return;
+        }
+        shell.borrow().show_section(name);
+    });
+    sidebar.pack_start(&nav, false, false, 0);
     let peers_label = gtk::Label::new(Some("— peers"));
     peers_label.set_xalign(0.0);
+    peers_label.style_context().add_class("quiet");
     let ratio_label = gtk::Label::new(Some("ratio —"));
     ratio_label.set_xalign(0.0);
+    ratio_label.style_context().add_class("quiet");
     sidebar.pack_end(&ratio_label, false, false, 0);
     sidebar.pack_end(&peers_label, false, false, 0);
 
@@ -127,10 +153,11 @@ pub fn open(
     let feed = FeedView::new();
     let player_rc = Rc::new(Arc::clone(&player));
     let slot_fs = Rc::clone(&slot);
-    let watch = WatchView::new(player.widget(), &player_rc, move |on| {
+    let watch = WatchView::new(player.widget(), &player_rc, move || {
         let Some(shell) = slot_fs.borrow().clone() else {
             return;
         };
+        let on = !shell.borrow().fullscreen.get();
         shell.borrow().set_fullscreen(on);
     });
     let library = LibraryView::new();
@@ -204,6 +231,7 @@ pub fn open(
     stack.add_named(&studio.root, "studio");
     stack.add_named(&node_view.root, "node");
     let settings_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    settings_scroll.set_shadow_type(gtk::ShadowType::None);
     settings_scroll.add(&settings_view.root);
     stack.add_named(&settings_scroll, "settings");
     stack.set_visible_child_name("feed");
@@ -225,6 +253,7 @@ pub fn open(
         sidebar: sidebar.clone(),
         peers_label: peers_label.clone(),
         ratio_label: ratio_label.clone(),
+        status_label: status_label.clone(),
         player: Arc::clone(&player),
         node: Arc::clone(&node),
         settings: RefCell::new(settings),
@@ -237,7 +266,7 @@ pub fn open(
         node_view,
         settings_view,
         section: RefCell::new("feed".into()),
-        radios,
+        nav,
         last_status: RefCell::new(None),
         last_feed: RefCell::new(Vec::new()),
         last_item: RefCell::new(None),
@@ -264,6 +293,19 @@ pub fn open(
     let closing_player = Arc::clone(&player);
     let closing_node = Arc::clone(&node);
     let closing_rt = rt.clone();
+    let slot_key = Rc::clone(&slot);
+    window.connect_key_press_event(move |_, event| {
+        if event.keyval() == gtk::gdk::keys::constants::Escape {
+            if let Some(shell) = slot_key.borrow().clone() {
+                if shell.borrow().fullscreen.get() {
+                    shell.borrow().set_fullscreen(false);
+                    return glib::Propagation::Stop;
+                }
+            }
+        }
+        glib::Propagation::Proceed
+    });
+
     window.connect_delete_event(move |_, _| {
         closing_player.stop();
         let node = Arc::clone(&closing_node);
@@ -275,6 +317,7 @@ pub fn open(
 
     window.show_all();
     shell.borrow().show_section("feed");
+    select_section(&shell, "feed");
     start_node(&shell);
     let tick_shell = Rc::clone(&shell);
     glib::timeout_add_local(Duration::from_secs(1), move || {
@@ -298,6 +341,8 @@ fn drain_inbox(shell: &Rc<RefCell<Shell>>, inbox: &RefCell<VecDeque<UiMsg>>) {
 fn wire_actions(shell: &Rc<RefCell<Shell>>) {
     let open_shell = Rc::clone(shell);
     shell.borrow().feed.connect_open(move |id| open_watch(&open_shell, id));
+    let studio_shell = Rc::clone(shell);
+    shell.borrow().feed.connect_studio(move || select_section(&studio_shell, "studio"));
     let open_shell = Rc::clone(shell);
     shell.borrow().library.connect_open(move |id| open_watch(&open_shell, id));
     let pin_shell = Rc::clone(shell);
@@ -363,7 +408,7 @@ fn open_watch(shell: &Rc<RefCell<Shell>>, id: String) {
             Some(s.node.media_url(&format!("/graft/{id}/playlist.m3u8")))
         }
     };
-    select_radio(shell, "watch");
+    select_section(shell, "watch");
     if let Some(url) = url {
         shell.borrow().request_item(&id);
         let player = Arc::clone(&shell.borrow().player);
@@ -371,17 +416,16 @@ fn open_watch(shell: &Rc<RefCell<Shell>>, id: String) {
     }
 }
 
-fn select_radio(shell: &Rc<RefCell<Shell>>, name: &str) {
-    let radio = shell
-        .borrow()
-        .radios
-        .iter()
-        .find(|(id, _)| id == name)
-        .map(|(_, radio)| radio.clone());
-    if let Some(radio) = radio {
-        if !radio.is_active() {
-            radio.set_active(true);
-        }
+fn select_section(shell: &Rc<RefCell<Shell>>, name: &str) {
+    let Some(index) = SECTIONS.iter().position(|(id, _)| *id == name) else {
+        return;
+    };
+    let list = shell.borrow().nav.clone();
+    if list.selected_row().map(|row| row.index() as usize) == Some(index) {
+        return;
+    }
+    if let Some(row) = list.row_at_index(index as i32) {
+        list.select_row(Some(&row));
     }
 }
 
@@ -416,12 +460,12 @@ fn schedule_self_test(app: gtk::Application, shell: Rc<RefCell<Shell>>) {
             let name = names[i];
             info!("section {name}");
             shell_steps.borrow().show_section(name);
-            select_radio(&shell_steps, name);
+            select_section(&shell_steps, name);
             step.set(i + 1);
             return glib::ControlFlow::Continue;
         }
         shell_steps.borrow().show_section("watch");
-        select_radio(&shell_steps, "watch");
+        select_section(&shell_steps, "watch");
         let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sim/fixtures/test.mp4");
         let url = format!("file://{}", file.display());
         info!("self-test picture {url}");
@@ -463,7 +507,6 @@ fn schedule_self_test(app: gtk::Application, shell: Rc<RefCell<Shell>>) {
 impl Shell {
     fn show_section(&self, name: &str) {
         self.stack.set_visible_child_name(name);
-        self.header.set_title(Some(section_title(name)));
         *self.section.borrow_mut() = name.to_string();
         self.request(name);
     }
@@ -549,7 +592,7 @@ impl Shell {
             UiMsg::NodeStarted(Ok(())) => {
                 info!("node online");
                 self.node_up.set(true);
-                self.header.set_subtitle(Some("online"));
+                self.set_note("online");
                 self.request_feed();
                 self.request_status();
                 if let Some(id) = self.pending_watch.borrow_mut().take() {
@@ -560,7 +603,7 @@ impl Shell {
             }
             UiMsg::NodeStarted(Err(err)) => {
                 error!("node start: {err}");
-                self.header.set_subtitle(Some("offline"));
+                self.set_note("offline");
                 self.feed.set_error(&format!("Node did not start: {err}"));
             }
             UiMsg::Feed(Ok(items)) => {
@@ -594,9 +637,14 @@ impl Shell {
             }
             UiMsg::Item(Err(err)) => self.watch.set_notice(&err),
             UiMsg::Library(Ok(snap)) => self.library.set_snapshot(&snap),
-            UiMsg::Library(Err(err)) => self.header.set_subtitle(Some(&err)),
+            UiMsg::Library(Err(err)) => self.set_note(&err),
             UiMsg::Status(Ok(status)) => {
-                self.peers_label.set_text(&format!("{} peers", status.peer_count));
+                let peers = if status.peer_count == 1 {
+                    "1 peer".to_string()
+                } else {
+                    format!("{} peers", status.peer_count)
+                };
+                self.peers_label.set_text(&peers);
                 self.ratio_label.set_text(&format!("ratio {}", fmt_ratio(status.ratio)));
                 self.node_view.set_status(&status);
                 *self.last_status.borrow_mut() = Some(status);
@@ -604,7 +652,7 @@ impl Shell {
             }
             UiMsg::Status(Err(_)) => {}
             UiMsg::Ticket(Ok(ticket)) => clipboard::copy_text(&ticket),
-            UiMsg::Ticket(Err(err)) => self.header.set_subtitle(Some(&err)),
+            UiMsg::Ticket(Err(err)) => self.set_note(&err),
             UiMsg::Publish(Ok(id)) => {
                 self.studio.set_result(&format!("Published {}", short_id(&id, 12)));
                 self.request_feed();
@@ -615,13 +663,13 @@ impl Shell {
                 self.request_item(&id);
             }
             UiMsg::Note(text) if text == "Pinned" || text == "Unpinned" => {
-                self.header.set_subtitle(Some(&text));
+                self.set_note(&text);
                 self.request_library();
                 if let Some(id) = self.watch_id.borrow().clone() {
                     self.request_item(&id);
                 }
             }
-            UiMsg::Note(text) if !text.is_empty() => self.header.set_subtitle(Some(&text)),
+            UiMsg::Note(text) if !text.is_empty() => self.set_note(&text),
             UiMsg::Note(_) => {}
         }
     }
@@ -782,7 +830,7 @@ impl Shell {
     fn restart_node(&self) {
         let settings = self.settings.borrow().clone();
         let node = Arc::clone(&self.node);
-        self.header.set_subtitle(Some("restarting"));
+        self.set_note("restarting");
         bus::spawn(&self.rt, &self.tx, async move {
             match node.restart(&settings).await {
                 Ok(()) => UiMsg::NodeStarted(Ok(())),
@@ -811,13 +859,17 @@ impl Shell {
         }
     }
 
+    fn set_note(&self, text: &str) {
+        self.status_label.set_text(text);
+    }
+
     fn set_fullscreen(&self, on: bool) {
         self.fullscreen.set(on);
         self.sidebar.set_visible(!on);
         self.watch.side.set_visible(!on);
-        self.watch.controls.set_visible(!on);
         self.watch.details.set_visible(!on);
         self.header.set_visible(!on);
+        self.watch.set_immersive(on);
         let _ = self.player.fullscreen(on);
         if on {
             self.window.fullscreen();
@@ -825,10 +877,6 @@ impl Shell {
             self.window.unfullscreen();
         }
     }
-}
-
-fn section_title(name: &str) -> &str {
-    SECTIONS.iter().find(|(id, _)| *id == name).map(|(_, title)| *title).unwrap_or("Graft")
 }
 
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {

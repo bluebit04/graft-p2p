@@ -31,6 +31,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", libdir.display());
     println!("cargo:rustc-link-lib=dylib=vlc");
     println!("cargo:rustc-link-lib=dylib=vlccore");
+    println!("cargo:rustc-link-lib=dylib=fontconfig");
     // client/src-tauri/target/debug and the repo target/debug both have to find .deps.
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../../../../.deps/usr/lib64");
     println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../../.deps/usr/lib64");

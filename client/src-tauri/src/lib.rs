@@ -14,6 +14,7 @@ use crate::node_handle::NodeHandle;
 use crate::player::VlcPlayer;
 use crate::settings::load_settings;
 use crate::ui::shell;
+use crate::ui::theme;
 
 pub fn run() {
     tracing_subscriber::fmt()
@@ -23,6 +24,7 @@ pub fn run() {
         )
         .init();
 
+    theme::register_fonts();
     gtk::init().expect("gtk init");
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     let settings = load_settings();

@@ -8,4 +8,5 @@ pub mod node;
 pub mod settings;
 pub mod shell;
 pub mod studio;
+pub mod theme;
 pub mod watch;

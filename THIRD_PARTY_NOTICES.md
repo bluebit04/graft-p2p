@@ -20,6 +20,18 @@ are not copied here; they are fetched at build time under their own licenses
   (see `vendor/noq-udp/src/unix.rs`). The original manifest is kept as
   `Cargo.toml.orig`.
 
+### `client/src-tauri/assets/fonts`
+
+- **Fraunces** Regular and SemiBold, optical size 72, instanced from the
+  upstream variable font. Copyright 2018 The Fraunces Project Authors
+  (https://github.com/undercasetype/Fraunces). License: SIL Open Font
+  License 1.1. See `client/src-tauri/assets/fonts/OFL-Fraunces.txt`.
+- **Source Sans 3** is the unmodified variable font
+  `SourceSans3[wght].ttf`. Copyright 2010-2020 Adobe. The license reserves
+  the name Source, so this tree keeps Adobe's file instead of a renamed
+  static cut. License: SIL Open Font License 1.1. See
+  `client/src-tauri/assets/fonts/OFL-SourceSans3.txt`.
+
 ### `web/hls.min.js`
 
 - Upstream: <https://github.com/video-dev/hls.js> (hls.js 1.5.17)

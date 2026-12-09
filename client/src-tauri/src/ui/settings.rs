@@ -1,6 +1,7 @@
 //! Settings bound to the desktop file. Restart is a separate control.
 
 use crate::settings::DesktopSettings;
+use crate::ui::theme;
 use gtk::prelude::*;
 
 pub struct SettingsView {
@@ -24,6 +25,8 @@ impl SettingsView {
         peers.buffer().unwrap().set_text(&initial.bootstrap_peers.join("\n"));
         let peers_scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         peers_scroll.set_size_request(-1, 96);
+        peers_scroll.set_shadow_type(gtk::ShadowType::None);
+        peers_scroll.style_context().add_class("field");
         peers_scroll.add(&peers);
         let quota = gtk::Entry::new();
         quota.set_text(&initial.quota_mb.to_string());
@@ -66,25 +69,32 @@ impl SettingsView {
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.pack_start(&save, false, false, 0);
         actions.pack_start(&restart, false, false, 0);
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        root.set_margin(16);
-        for (caption, widget) in [
-            ("Bootstrap tickets, one per line", peers_scroll.upcast::<gtk::Widget>()),
-            ("Quota (MB)", quota.clone().upcast()),
-            ("NAT", nat.clone().upcast()),
-            ("Region", region.clone().upcast()),
-            ("Hardware decode", hwdec.clone().upcast()),
-            ("Reachable IP", advertise.clone().upcast()),
-            ("Max debt bytes", debt.clone().upcast()),
-        ] {
-            let label = gtk::Label::new(Some(caption));
-            label.set_xalign(0.0);
-            root.pack_start(&label, false, false, 0);
-            root.pack_start(&widget, false, false, 0);
-        }
-        root.pack_start(&work_first, false, false, 0);
-        root.pack_start(&notifications, false, false, 0);
-        root.pack_start(&actions, false, false, 0);
+        let playback = theme::form_grid();
+        theme::form_pair(&playback, 0, "Hardware decode", &hwdec.clone().upcast(), false);
+        let network = theme::form_grid();
+        theme::form_pair(&network, 0, "Bootstrap tickets", &peers_scroll.upcast(), true);
+        theme::form_pair(&network, 1, "NAT", &nat.clone().upcast(), false);
+        theme::form_pair(&network, 2, "Region", &region.clone().upcast(), false);
+        theme::form_pair(&network, 3, "Reachable IP", &advertise.clone().upcast(), false);
+        let storage = theme::form_grid();
+        theme::form_pair(&storage, 0, "Quota (MB)", &quota.clone().upcast(), false);
+        theme::form_pair(&storage, 1, "Max debt bytes", &debt.clone().upcast(), false);
+        let playback_group = theme::group("Playback");
+        playback_group.pack_start(&playback, false, false, 0);
+        let network_group = theme::group("Network");
+        network_group.pack_start(&network, false, false, 0);
+        let storage_group = theme::group("Storage");
+        storage_group.pack_start(&storage, false, false, 0);
+        storage_group.pack_start(&work_first, false, false, 0);
+        storage_group.pack_start(&notifications, false, false, 0);
+        storage_group.pack_start(&actions, false, false, 0);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        root.set_margin(32);
+        theme::cap_form(&root);
+        root.pack_start(&theme::page("Settings"), false, false, 0);
+        root.pack_start(&playback_group, false, false, 0);
+        root.pack_start(&network_group, false, false, 0);
+        root.pack_start(&storage_group, false, false, 0);
         root.pack_start(&message, false, false, 0);
         Self {
             root,
