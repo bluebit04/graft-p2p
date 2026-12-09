@@ -44,6 +44,7 @@ pub mod storage;
 pub mod sync;
 pub mod util;
 pub mod vanguard;
+pub mod vanguard_registry;
 pub mod whisper;
 
 pub use p2p::{

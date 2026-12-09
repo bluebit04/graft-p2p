@@ -1730,6 +1730,107 @@ impl Node {
         self.is_vanguard
     }
 
+    /// Bootstrap a genesis vanguard registry from the current vanguard ticket
+    /// set (plus ourselves when we are a vanguard). Requires enough local
+    /// signing keys — for a single-node bootstrap the node signs alone with
+    /// threshold 1; multi-node genesis is assembled off-band and gossiped.
+    pub fn bootstrap_vanguard_registry(&self) -> Result<()> {
+        use crate::vanguard_registry::{SignedRegistry, ShareRefreshPlan};
+        if !self.is_vanguard {
+            bail!("only a vanguard can bootstrap the registry");
+        }
+        let mut members = Vec::new();
+        members.push(*self.endpoint().id().as_bytes());
+        for addr in self.vanguard_tickets.lock_safe().iter() {
+            members.push(*addr.id.as_bytes());
+        }
+        members.sort();
+        members.dedup();
+        let threshold = self.vanguard.lock_safe().threshold.min(members.len()).max(1);
+        let secret = self.endpoint().secret_key().clone();
+        let reg = SignedRegistry::genesis(members, threshold, &[secret])?;
+        let advanced = self.vanguard.lock_safe().apply_registry(reg.clone())?;
+        if advanced {
+            let plan = ShareRefreshPlan::from_registry(&reg);
+            self.vanguard.lock_safe().mark_refreshed(plan.epoch);
+            sim_info!(
+                "sim_event vanguard_registry_genesis epoch={} members={}",
+                plan.epoch,
+                plan.holders.len()
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn gossip_vanguard_registry(&self) -> Result<()> {
+        let Some(reg) = self.vanguard.lock_safe().registry.clone() else {
+            return Ok(());
+        };
+        let env = crate::whisper::WhisperEnvelope::VanguardRegistry(reg);
+        let peers: Vec<_> = self.peer_addrs.lock_safe().values().cloned().collect();
+        for addr in peers.into_iter().take(16) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::whisper::send_envelope(self.endpoint(), addr, env.clone()),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// If the accepted registry advanced past our last refresh, re-point the
+    /// escrow holder list used for *new* publishes. Existing videos keep their
+    /// capsules (holders are bound at publish time); a full re-deal of every
+    /// active video is left to an operator-triggered path to avoid mass
+    /// re-encrypt storms.
+    pub fn maybe_note_share_refresh(&self) {
+        use crate::vanguard_registry::ShareRefreshPlan;
+        let mut vg = self.vanguard.lock_safe();
+        if !vg.needs_share_refresh() {
+            return;
+        }
+        if let Some(reg) = vg.registry.clone() {
+            let plan = ShareRefreshPlan::from_registry(&reg);
+            vg.set_vanguard_ids(plan.holders.clone());
+            vg.mark_refreshed(plan.epoch);
+            sim_info!(
+                "sim_event vanguard_share_refresh epoch={} holders={}",
+                plan.epoch,
+                plan.holders.len()
+            );
+        }
+    }
+
+    /// Admit a candidate into a proposed next epoch when their effective trust
+    /// clears the floor. Returns the signed registry for gossip when we hold
+    /// enough co-signers locally (single-signer bootstrap / lab use).
+    pub fn propose_vanguard_admission(&self, candidate: [u8; 32], effective_trust: u64) -> Result<()> {
+        use crate::vanguard_registry::{self, propose_next};
+        if !vanguard_registry::eligible_for_vanguard(effective_trust) {
+            bail!(
+                "candidate trust {effective_trust} below vanguard floor {}",
+                vanguard_registry::MIN_VANGUARD_TRUST
+            );
+        }
+        let (prior, secrets) = {
+            let vg = self.vanguard.lock_safe();
+            let Some(reg) = vg.registry.clone() else {
+                bail!("no registry to extend; bootstrap first");
+            };
+            (reg.epoch, vec![self.endpoint().secret_key().clone()])
+        };
+        let mut members = prior.members.clone();
+        if !members.contains(&candidate) {
+            members.push(candidate);
+        }
+        let next = propose_next(&prior, members, &secrets)?;
+        let advanced = self.vanguard.lock_safe().apply_registry(next)?;
+        if advanced {
+            self.maybe_note_share_refresh();
+        }
+        Ok(())
+    }
+
     pub fn is_bad_uploader(&self) -> bool {
         self.adversary.bad_uploader()
     }

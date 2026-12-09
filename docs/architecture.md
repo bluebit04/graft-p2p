@@ -72,6 +72,7 @@ node inside the app.
 | `src/manifest.rs` | Encrypted HLS manifests and creator-signed key capsules (commitments and holder set, never key material). |
 | `src/escrow.rs` | Feldman verifiable secret sharing (`vsss-rs`, ristretto255) of per-video content keys. |
 | `src/lease.rs` | Playback leases (`/graft/lease/1`): viewer-bound encrypted share delivery, grant verification, key reconstruction. |
+| `src/vanguard_registry.rs` | Signed, epoch-based vanguard membership. New members need `effective_trust >= 70`; rotation marks a proactive share-refresh for subsequent publishes. |
 | `src/vanguard.rs` | Vanguard escrow-share custody and per-video moderation state (`Active` / `Paused` / `Revoked`). |
 | `src/moderation.rs` | Reciprocity-weighted community flags and provisional pause. |
 | `src/comments.rs` | Signed, append-only per-video comment log (`/graft/comments/1`) with hide, vote and spam messages. |

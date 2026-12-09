@@ -19,6 +19,7 @@ use crate::moderation::{FlagReceipt, SharedFlags, verify_flag};
 use crate::pow::{read_msg, read_msg_max, write_msg};
 use crate::reciprocity::ReciprocityLedger;
 use crate::reputation::{FlowReport, ReputationView};
+use crate::vanguard_registry::SignedRegistry;
 use crate::vanguard::{ModerationKind, SharedVanguard};
 
 pub const WHISPER_ALPN: &[u8] = b"/graft/whisper/1";
@@ -94,6 +95,7 @@ pub enum WhisperEnvelope {
     ContentAnnounce(ContentAnnounce),
     /// Bounded BarterCast edge gossip.
     FlowReports(Vec<FlowReport>),
+    VanguardRegistry(SignedRegistry),
 }
 
 fn sign_payload(suspect: &[u8; 32], hash: &[u8; 32], ts_ms: u64) -> [u8; 32] {
@@ -406,6 +408,16 @@ async fn handle_whisper(
                 0,
             );
             vg.store_share(msg.video_id, msg.share, msg.capsule);
+        }
+        WhisperEnvelope::VanguardRegistry(reg) => {
+            let epoch = reg.epoch.epoch;
+            match proto.vanguard.lock_safe().apply_registry(reg) {
+                Ok(true) => {
+                    tracing::info!("sim_event vanguard_registry_applied epoch={epoch}");
+                }
+                Ok(false) => {}
+                Err(err) => bail!("vanguard registry rejected: {err:#}"),
+            }
         }
         WhisperEnvelope::FlowReports(reports) => {
             // Soft ingest: reports are unsigned observations from a peer we already
