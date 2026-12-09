@@ -36,7 +36,9 @@ are not copied here; they are fetched at build time under their own licenses
 
 - Upstream: <https://github.com/video-dev/hls.js> (hls.js 1.5.17)
 - License: Apache-2.0.
-- Used by the loopback HLS player page in `web/`.
+- Used by the parked static page in `web/` (`web/index.html`, `web/hls-smoke.html`).
+  The node does not serve that directory, and the desktop client does not use
+  it.
 
 ## Runtime dependencies (not distributed here)
 

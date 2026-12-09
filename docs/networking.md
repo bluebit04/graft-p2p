@@ -26,10 +26,11 @@ carries *signed, typed* envelopes (moderation quorum, share escrow, content
 announces, BarterCast flow reports) with per-sender trust gates. PEX exchanges
 peer tickets under the same ALPN discipline.
 
-**Decision:** do **not** replace whisper or pex with iroh-gossip in this phase.
-A future migration could put content announces on a gossip topic, but escrow
-and moderation need the existing request/response + signature checks. Revisit
-after Phase 7 (vanguard election) when the signed registry may want a
+**Decision:** do **not** replace whisper or pex with iroh-gossip. The signed
+vanguard registry now exists and still travels on whisper
+(`WhisperEnvelope::VanguardRegistry`), as do escrow and moderation, which need
+the existing request/response and signature checks. A future migration could
+put content announces on a gossip topic; the registry does not need a separate
 broadcast surface.
 
 ## Deploy sketch for a self-hosted iroh-relay

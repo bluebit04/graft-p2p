@@ -18,9 +18,9 @@ an earlier phase-by-phase build brief.
 
 ```mermaid
 flowchart LR
-    subgraph clientApp [Desktop client - Tauri v2]
-        ui[TypeScript UI]
-        player[libVLC embed]
+    subgraph clientApp [Desktop client - GTK 3]
+        ui[GTK shell]
+        player[libVLC 4 OpenGL]
         inproc[In-process node]
     end
     subgraph nodeProc [Graft node - Rust]
@@ -62,7 +62,7 @@ node inside the app.
 | Module | Responsibility |
 | --- | --- |
 | `src/main.rs` | CLI entry point (`clap`): ports, data dir, quota, NAT class, adversarial sim roles. |
-| `src/p2p.rs` | iroh `Endpoint` and `iroh-blobs` setup, peer management, connection gating, audit and publish orchestration. |
+| `src/p2p/` | iroh `Endpoint` and `iroh-blobs` setup, peer management, connection gating, audit and publish orchestration. |
 | `src/storage.rs` | Quota-enforced blob store on `iroh-blobs` `FsStore`; pins assigned hashes. |
 | `src/reciprocity.rs` | Barter ledger in SQLite: bytes and compute served/received per peer, audit counters, trust score, throttling, onboarding. |
 | `src/reputation.rs` | BarterCast-style subjective max-flow reputation over the reciprocity ledger, gossiped as bounded flow reports on whisper. Blended into peer selection via `effective_trust`. |
@@ -84,10 +84,22 @@ node inside the app.
 | `client/` | GTK 3 desktop app. libVLC 4 draws into the Watch section; Feed, Library, Studio, Node, and Settings talk to the in-process node. |
 | `sim/` | Shadow topology generator, result parser, fixtures. |
 | `deploy/` | systemd unit, installer and env template for real hosts. |
-| `web/` | Static browser player page and vendored `hls.js`. |
+| `web/` | Parked static hls.js page (`web/index.html`, `web/app.js`, `web/style.css`, `web/hls-smoke.html`, vendored `web/hls.min.js`). Not served by the node and not the desktop UI. |
 
-All peer-to-peer protocols run over QUIC (iroh) with a distinct ALPN per
-protocol: blobs, audit, compute, comments, whisper, pex, relay, lease and identity.
+All peer-to-peer protocols run over QUIC (iroh). Nine ALPNs are registered in
+`src/p2p/session.rs`:
+
+| ALPN | Role |
+| --- | --- |
+| `/graft/id/1` | Two-stage identity proof of work. |
+| `/iroh-bytes/4` | `iroh-blobs` verified blob transfer (`iroh_blobs::ALPN`). |
+| `/graft/audit/2` | Proof-of-storage challenges. |
+| `/graft/lease/1` | Playback leases and share delivery. |
+| `/graft/compute/1` | Distributed ffmpeg jobs. |
+| `/graft/relay/1` | Metered circuit relay. Accepted only by a public swarm node or `--relay-server-only`. |
+| `/graft/pex/1` | Bounded peer exchange. |
+| `/graft/whisper/1` | Signed gossip: audits, moderation, escrow, the vanguard registry, and flow reports. |
+| `/graft/comments/1` | Append-only comment log. |
 
 ## Transport and storage
 
@@ -101,17 +113,24 @@ protocol: blobs, audit, compute, comments, whisper, pex, relay, lease and identi
 
 ## Identity and sybil resistance
 
-Node ids must satisfy a two-stage proof of work (`src/pow.rs`):
+Node ids must satisfy a two-stage proof of work (`src/pow.rs`). The two stages
+do not use the same hash.
 
 1. **Static (`c1`)**: `BLAKE3(node_id)` has at least `c1` leading zero bits.
-   The key is ground once and persisted.
-2. **Dynamic (`c2`)**: `BLAKE3(node_id || nonce)` has at least `c2` leading zero
-   bits, with the nonce stored beside the key.
+   The key is ground once and persisted. This stage is always BLAKE3.
+2. **Dynamic (`c2`)**: a nonce stored beside the key, combined with the node
+   id, has at least `c2` leading zero bits. `--pow-hasher` selects the hash:
+   - **BLAKE3** (default, `blake3`): `BLAKE3(node_id || nonce)`. This is the
+     fast path for Shadow. `--pow-c1` and `--pow-c2` both default to 8 leading
+     zero bits.
+   - **Argon2id** (`argon2id`): the memory-hard dynamic stage, recommended for
+     real deployments alongside roughly 16 bits. Parameters are 64 MiB, time
+     cost 2, parallelism 1, and salt `graft-pow-v1`, overridable with
+     `GRAFT_ARGON2_M_KIB` and `GRAFT_ARGON2_T`.
 
-Peers exchange these proofs on `/graft/id/1` and drop peers that fail. Defaults
-are low (8 bits) so simulations are fast; the CLI help suggests about 16 for
-real deployments. This raises the cost of minting identities; it does not by
-itself stop a well-resourced attacker.
+Peers exchange these proofs on `/graft/id/1` and drop peers that fail. This
+raises the cost of minting identities; it does not by itself stop a
+well-resourced attacker.
 
 ## Reciprocity and proof of storage
 
@@ -125,6 +144,14 @@ cap:
   in place until the peer passes a later audit.
 - With work-first off, the full `--max-debt-bytes` cap applies and an
   over-debt throttle clears itself once the deficit is back under the cap.
+
+`src/reputation.rs` sits beside that SQLite ledger. Each node keeps a
+BarterCast-style subjective graph of who gave bytes to whom, drawn from its
+own ledger rows and from gossip. A peer's score is the arctan of max-flow
+toward us minus max-flow toward them, mapped into 0–100. At most 32 flow
+reports (`MAX_REPORTS`) are kept and gossiped on `/graft/whisper/1`.
+`effective_trust` (`src/p2p/publish.rs`) blends them as 70% ledger trust and
+30% reputation units.
 
 `src/audit.rs` issues random byte-range BLAKE3 challenges. A pass raises trust
 and clears throttling; a mismatch lowers trust sharply and throttles; a timeout
@@ -184,9 +211,18 @@ which stops lease issuance and lets them shred their shares
 come back by unpausing. Because a viewer needs `threshold` holders, enough
 holders pausing (n - threshold + 1) is enough to deny the key.
 
-Known limitations: the escrow is only as strong as the vanguard set, the
-vanguard set is currently configured rather than elected, and none of this has
-been independently reviewed.
+Known limitations: the escrow is only as strong as the vanguard set, and none
+of this has been independently reviewed. Membership is a signed epoch registry
+(`src/vanguard_registry.rs`), gossiped on whisper (`src/p2p/gossip.rs`:
+`bootstrap_vanguard_registry`, `gossip_vanguard_registry`,
+`propose_vanguard_admission`, and inbound `WhisperEnvelope::VanguardRegistry`).
+A candidate needs `effective_trust` of at least 70. A later epoch is valid only
+when at least the prior epoch's threshold of prior members have signed it, and
+a single local key cannot meet a threshold above 1. Bootstrap caveat: genesis
+is still signed from the configured ticket set (`--peer` seeds and vanguard
+tickets learned from bootstrap `/status`). A lone vanguard can sign a
+threshold-1 genesis (the threshold is clamped with `min(members).max(1)`, and
+only the local key is used). Hostile vanguards are untested.
 
 ## Networking
 
@@ -198,22 +234,26 @@ There are two HTTP listeners (`src/gateway.rs`):
 
 - **Peer discovery** (`--bind:--http-port`, default 5101) serves only
   `GET /status` (tickets, pins, vanguards; no reciprocity ledger or storage
-  accounting) and `POST /connect` (small body, bounded concurrency). Publishing,
-  importing, fetching, auditing and library access do not exist on it.
+  accounting) and `POST /connect` (16 KiB body, at most 16 requests in flight).
+  Publishing, importing, fetching, auditing and library access do not exist on
+  it.
 - **Control plane** (`--http-listen`, default `127.0.0.1:7101`) carries the
-  JSON API, publishing and HLS playback. It refuses to bind a non-loopback
-  address unless `GRAFT_CONTROL_ALLOW_REMOTE=1`, and every request passes:
-  1. a `Host` allowlist (`127.0.0.1`, `localhost`, `[::1]`; extendable with
-     `GRAFT_CONTROL_EXTRA_HOSTS`) so a DNS-rebinding page is refused;
-  2. an `Origin` allowlist (the gateway's own origin and the desktop shell's
-     `tauri://localhost`; extendable with `GRAFT_CONTROL_EXTRA_ORIGINS`), applied
-     to every method, so cross-site pages cannot read or drive the API;
+  JSON API, the publisher, and the HLS decryptor. It refuses to bind a
+  non-loopback address unless `GRAFT_CONTROL_ALLOW_REMOTE=1`, and every request
+  passes:
+  1. a `Host` allowlist (`127.0.0.1`, `localhost`, `[::1]`, `::1`; extendable
+     with `GRAFT_CONTROL_EXTRA_HOSTS`) so a DNS-rebinding page is refused;
+  2. an `Origin` allowlist (the gateway's own loopback origins, extendable with
+     `GRAFT_CONTROL_EXTRA_ORIGINS`), applied to every method, so cross-site
+     pages cannot read or drive the API. `Guard::new` in `src/gateway.rs` still
+     accepts three unused historical shell origins; the GTK client does not
+     send them;
   3. a bearer token read from `<data-dir>/control.token` (32 random bytes,
      hex, mode 0600, created on first start). Requests without `Origin`
-     (curl, scripts) must send `Authorization: Bearer <token>`. Media players
-     and `<img>` cannot set headers, so `GET /graft/*`, `/blob/*` and `/watch/*`
-     also accept `?token=`; served playlists carry the token on their segment
-     URIs.
+     (curl, scripts) must send `Authorization: Bearer <token>`. `?token=` is
+     accepted only on GET and HEAD under `/graft/`, `/blob/`, and `/watch/`
+     (playlists, segments, and `thumb.jpg`). Served playlists rewrite segment
+     URIs with the token.
 
 The desktop app reads the token in-process. libVLC opens the loopback playlist
 URL with `?token=`, and thumbnails are image bytes drawn in GTK. The client
@@ -248,11 +288,22 @@ directory.
 
 ## Desktop client
 
-`client/` is a Tauri v2 app. It runs a full node in-process, serves HLS and
-thumbnails to its own player over loopback, and plays them with **libVLC**.
-libVLC still decodes, mixes audio, and composites subtitles; the finished frame
-is painted in a GTK widget on the session backend (Wayland or X11). The process
-does not set `GDK_BACKEND`. See [client/README.md](../client/README.md).
+`client/src-tauri` is a native GTK 3 application. It is a separate Cargo
+package with its own lockfile, outside the root crate build, so the GTK
+dependency tree does not fail `cargo deny` for the node and a plain
+`cargo build` does not need GTK or libVLC headers. The app runs a full node
+in-process. libVLC 4 decodes, mixes audio, and composites subtitles; finished
+frames arrive through `libvlc_video_set_output_callbacks` and are painted as an
+OpenGL texture in a `GtkGLArea`
+(`client/src-tauri/src/ui/gl_video.rs`). The process does not set
+`GDK_BACKEND`. See [client/README.md](../client/README.md).
+
+`web/` is a parked static hls.js page (`web/index.html`, `web/app.js`,
+`web/style.css`, `web/hls-smoke.html`, and vendored `web/hls.min.js` 1.5.17).
+The control plane does
+not serve that directory. `GET /` returns `{"service":"graft","ui":"desktop"}`,
+and `/watch/{hash}` redirects to the HLS playlist. The page is not the desktop
+UI.
 
 ## Simulation and test harness
 
