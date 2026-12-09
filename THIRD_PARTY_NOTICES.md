@@ -28,9 +28,9 @@ licenses (see below).
 
 ## Runtime dependencies (not distributed here)
 
-- **libVLC / VLC** (LGPL-2.1+ libraries, GPL-2.0+ application): the desktop
-  client links against libVLC for embedded playback. This is the reason the
-  client is distributed under GPL-3.0-or-later.
+- **libmpv / mpv** (GPL-2.0+ with LGPL-2.1+ build options depending on the
+  distribution): the desktop client links against libmpv for embedded playback
+  (X11 `wid` or Wayland OpenGL render API via `gtk::GLArea`).
 - **FFmpeg**: the node invokes the system `ffmpeg` and `ffprobe` binaries for
   HLS segmentation and transcoding. FFmpeg's license depends on how your
   distribution builds it (LGPL-2.1+ or GPL-2+). It is not bundled.

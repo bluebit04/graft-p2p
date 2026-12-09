@@ -2,8 +2,9 @@ mod commands;
 mod node_handle;
 mod player;
 mod settings;
+mod gl_overlay;
+mod mpv_ffi;
 mod surface;
-mod vlc_ffi;
 
 use std::sync::Arc;
 
@@ -15,12 +16,12 @@ use tauri::{
 };
 use tracing::info;
 
-use crate::{node_handle::NodeHandle, player::VlcPlayer, settings::DesktopSettings};
+use crate::{node_handle::NodeHandle, player::MpvPlayer, settings::DesktopSettings};
 
 pub struct AppState {
     pub settings: Mutex<DesktopSettings>,
     pub node: Arc<NodeHandle>,
-    pub player: Arc<VlcPlayer>,
+    pub player: Arc<MpvPlayer>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,7 +34,7 @@ pub fn run() {
         .init();
 
     let settings = crate::settings::load_settings();
-    let player = Arc::new(VlcPlayer::new().expect("libvlc player"));
+    let player = Arc::new(MpvPlayer::new().expect("libmpv player"));
     player.set_hwdec(&settings.hwdec);
 
     let node = Arc::new(NodeHandle::new());
@@ -104,12 +105,24 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
-                match surface::parent_xid_from_tauri(&win) {
-                    Ok(xid) => {
-                        info!("main window XID={xid:#x}");
-                        app.state::<AppState>().player.set_parent_xid(xid);
+                let st = app.state::<AppState>();
+                if st.player.uses_render_api() {
+                    match win.gtk_window() {
+                        Ok(gtk_win) => {
+                            if let Err(err) = gl_overlay::attach(&gtk_win, st.player.clone()) {
+                                tracing::error!("GLArea overlay: {err:#}");
+                            }
+                        }
+                        Err(err) => tracing::error!("gtk_window: {err}"),
                     }
-                    Err(err) => tracing::error!("parent XID: {err:#}"),
+                } else {
+                    match surface::parent_xid_from_tauri(&win) {
+                        Ok(xid) => {
+                            info!("main window XID={xid:#x}");
+                            st.player.set_parent_xid(xid);
+                        }
+                        Err(err) => tracing::error!("parent XID: {err:#}"),
+                    }
                 }
             }
 
