@@ -1,4 +1,5 @@
-//! X11 child window used as libVLC video drawable (XWayland/X11).
+//! X11 child window used as libmpv `wid` drawable (X11 / XWayland).
+//! Pure Wayland uses [`crate::gl_overlay`] instead.
 
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
